@@ -1120,6 +1120,16 @@ pub struct Cli {
     pub alert_service_mem: Option<u64>,
 
     #[arg(
+        long = "alert-service-cpu",
+        value_name = "PCT",
+        help = t(
+            "服务 CPU 哨兵：任一 systemd 服务的 cgroup CPU 占用（cpu.stat usage_usec 差分成百分比，100% = 一个核）连续 5 次采样超过该值即触发，详情按占用点名单元——多核机器上一个失控服务可以一路吃满全部核；内存哨兵盯吃多少，这个盯烧多快。Linux systemd 独有；--check 用隔 1 秒双采样差分判定。TUI、--watch 和 --check",
+            "Service-CPU sentinel: fire when any systemd service's cgroup CPU usage (cpu.stat usage_usec diffed into a percent, 100% = one core) exceeds this value for 5 consecutive samples, the detail naming units by usage — on a many-core box one runaway service can eat every core; the memory sentinel watches how much, this one how fast. Linux systemd only; --check judges from two samples one second apart. TUI, --watch and --check"
+        )
+    )]
+    pub alert_service_cpu: Option<f64>,
+
+    #[arg(
         long = "alert-net",
         value_name = "MB/S",
         help = t(

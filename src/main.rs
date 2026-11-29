@@ -950,6 +950,10 @@ fn fleet_alert_picks(
         // peers) — the sentinel judges it here like every machine reading
         service_mem_limit: cli.alert_service_mem,
         service_mems: sample.service_mems.clone(),
+        // service cpu needs a tick-to-tick usage diff that only the far
+        // watch has — the snapshot carries no usage_usec series
+        service_cpu_limit: None,
+        service_cpus: Vec::new(),
         repeat: cli.alert_repeat,
     };
     history::system_alert_picks(&sample.stats, st, &limits, interval)
@@ -2152,6 +2156,30 @@ fn run_check_once(platform: &dyn Platform, cli: &cli::Cli) -> i32 {
     } else {
         Vec::new()
     };
+    // the cpu sentinel is a rate: two sweeps one second apart, the
+    // --check convention every rate threshold shares
+    let service_cpus = if cli.alert_service_cpu.is_some() {
+        let usage = || {
+            crate::platform::enumerate_services()
+                .iter()
+                .filter_map(|s| s.cpu_time_us.map(|c| (s.name.clone(), c)))
+                .collect::<Vec<(String, u64)>>()
+        };
+        let before = usage();
+        std::thread::sleep(Duration::from_secs(1));
+        let after = usage();
+        after
+            .iter()
+            .filter_map(|(u, c)| {
+                before
+                    .iter()
+                    .find(|(bu, _)| bu == u)
+                    .map(|(_, b)| (u.clone(), c.saturating_sub(*b) as f64 / 10_000.0))
+            })
+            .collect::<Vec<(String, f64)>>()
+    } else {
+        Vec::new()
+    };
     let mut machine_lines = machine_check_lines(
         cli,
         &stats,
@@ -2162,6 +2190,7 @@ fn run_check_once(platform: &dyn Platform, cli: &cli::Cli) -> i32 {
         dstate_count,
         &failed_units,
         &service_mems,
+        &service_cpus,
         net_rate,
         drop_rate,
         retrans_rate,
@@ -2628,6 +2657,10 @@ fn machine_check_lines(
     // armed — the service-memory sentinel's input; the local --check maps
     // its live sweep to pairs, the fleet --check reads the snapshot's
     service_mems: &[(String, u64)],
+    // (unit, cpu percent) pairs from two samples one second apart, only
+    // fetched when `alert_service_cpu` is armed — the rate sentinel's
+    // --check convention
+    service_cpus: &[(String, f64)],
     net_rate: Option<f64>,
     drop_rate: Option<f64>,
     retrans_rate: Option<f64>,
@@ -2854,6 +2887,27 @@ fn machine_check_lines(
             ));
         }
     }
+    if let Some(limit) = cli.alert_service_cpu {
+        let mut over: Vec<(String, f64)> = service_cpus
+            .iter()
+            .filter(|(_, pct)| *pct > limit)
+            .cloned()
+            .collect();
+        over.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        if !over.is_empty() {
+            let named: Vec<String> = over
+                .iter()
+                .take(3)
+                .map(|(u, pct)| format!("{u} {pct:.0}%"))
+                .collect();
+            out.push(format!(
+                "{} service(s) above {limit}% cpu — {}{}",
+                over.len(),
+                named.join(", "),
+                if over.len() > named.len() { "…" } else { "" }
+            ));
+        }
+    }
     out
 }
 
@@ -2909,6 +2963,9 @@ fn run_check_fleet(bases: &[String], cli: &cli::Cli) -> i32 {
                     // the snapshot carries the far host's own service
                     // cgroup memory — the sentinel judges it here
                     &sample.service_mems,
+                    // service cpu needs the far watch's tick diff; the
+                    // one-shot fetch has no second sample to diff
+                    &[],
                     net_rate,
                     drop_rate,
                     retrans_rate,
@@ -8158,6 +8215,11 @@ fn main() {
                         } else {
                             Vec::new()
                         };
+                        let service_cpus = if cli.alert_service_cpu.is_some() {
+                            history::service_cpu_pcts(&mut sys_alert)
+                        } else {
+                            Vec::new()
+                        };
                         let limits = history::SysAlertLimits {
                             load: cli.alert_load,
                             mem_pct: cli.alert_mem_pct,
@@ -8198,6 +8260,8 @@ fn main() {
                             },
                             service_mem_limit: cli.alert_service_mem,
                             service_mems,
+                            service_cpu_limit: cli.alert_service_cpu,
+                            service_cpus,
                             repeat: cli.alert_repeat,
                         };
                         let mut sys_picks = history::system_alert_picks(
@@ -10076,6 +10140,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             "2",
             "--alert-service-mem",
             "512",
+            "--alert-service-cpu",
+            "50",
         ]);
         let stats = crate::platform::SystemStats {
             temp: Some(("acpitz".into(), 85.0)),
@@ -10131,12 +10197,13 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             &failed,
             // service-memory sentinel inputs (the sweep when armed)
             &[("leaky.service".to_string(), 768 * 1024 * 1024)],
+            &[("leaky.service".to_string(), 850.0), ("busy.service".to_string(), 120.0)],
             None,
             None,
             None,
             None,
         );
-        assert_eq!(lines.len(), 9, "{lines:?}");
+        assert_eq!(lines.len(), 10, "{lines:?}");
         assert!(
             lines
                 .iter()
@@ -10189,6 +10256,14 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 .any(|l| l.contains("1 service(s) above 512 MB — leaky.service 768.0M")),
             "{lines:?}"
         );
+        assert!(
+            lines
+                .iter()
+                .any(|l| {
+                    l.contains("2 service(s) above 50% cpu — leaky.service 850%, busy.service 120%")
+                }),
+            "{lines:?}"
+        );
         // under every line → nothing to report
         let quiet = crate::platform::SystemStats::default();
         assert!(
@@ -10200,6 +10275,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 0,
                 0,
                 0,
+                &[],
                 &[],
                 &[],
                 None,

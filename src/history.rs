@@ -571,6 +571,14 @@ pub struct SysAlertState {
     pub service_mem_streak: u32,
     pub service_mem_firing: bool,
     pub service_mem_fired_secs: u32,
+    /// The services' cumulative cpu.stat usage_usec at the previous tick
+    /// — diffed into per-service CPU percent for the --alert-service-cpu
+    /// sentinel (100% = one core).
+    pub service_cpu_prev: Option<std::collections::HashMap<String, u64>>,
+    pub service_cpu_prev_at: Option<std::time::Instant>,
+    pub service_cpu_streak: u32,
+    pub service_cpu_firing: bool,
+    pub service_cpu_fired_secs: u32,
 }
 
 /// The armed machine-wide alert thresholds plus the inputs they compare
@@ -699,7 +707,60 @@ pub struct SysAlertLimits {
     /// This sample's (unit, cgroup bytes) pairs, biggest first is not
     /// required — the judge sorts.
     pub service_mems: Vec<(String, u64)>,
+    /// --alert-service-cpu: fire when any service's cgroup CPU percent
+    /// exceeds this (100% = one core). `service_cpus` carries this
+    /// sample's (unit, percent) pairs, computed by the caller from the
+    /// tick-to-tick usage_usec diff (`service_cpu_pcts_from`); the first
+    /// tick has no previous, so it disarms the check — the arming
+    /// samples are exactly the streak it needs anyway.
+    pub service_cpu_limit: Option<f64>,
+    pub service_cpus: Vec<(String, f64)>,
     pub repeat: Option<u64>,
+}
+
+/// Diff this tick's cumulative service cpu.stat readings against the
+/// previous tick's into per-service CPU percent (100% = one core).
+/// The first tick (no previous) disarms — the arming samples are the
+/// streak the sentinel needs anyway. The caller feeds the sweep; this
+/// stays pure so the math is testable.
+pub fn service_cpu_pcts_from(
+    cur: &std::collections::HashMap<String, u64>,
+    prev: Option<&std::collections::HashMap<String, u64>>,
+    prev_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Vec<(String, f64)> {
+    let Some(prev) = prev else { return Vec::new() };
+    let Some(at) = prev_at else { return Vec::new() };
+    let dt = now.duration_since(at).as_secs_f64();
+    if dt <= 0.0 {
+        return Vec::new();
+    }
+    cur.iter()
+        .filter_map(|(unit, c)| {
+            prev.get(unit).map(|p| {
+                (unit.clone(), c.saturating_sub(*p) as f64 / dt / 10_000.0)
+            })
+        })
+        .collect()
+}
+
+/// The caller's one-liner: sweep the services, diff, and park both sides
+/// back in the state for next tick.
+pub fn service_cpu_pcts(state: &mut SysAlertState) -> Vec<(String, f64)> {
+    let cur: std::collections::HashMap<String, u64> =
+        crate::platform::enumerate_services()
+            .iter()
+            .filter_map(|s| s.cpu_time_us.map(|c| (s.name.clone(), c)))
+            .collect();
+    let pcts = service_cpu_pcts_from(
+        &cur,
+        state.service_cpu_prev.as_ref(),
+        state.service_cpu_prev_at,
+        std::time::Instant::now(),
+    );
+    state.service_cpu_prev = Some(cur);
+    state.service_cpu_prev_at = Some(std::time::Instant::now());
+    pcts
 }
 
 /// Diff cumulative NIC byte totals into a machine-wide throughput in MB/s.
@@ -1660,6 +1721,8 @@ pub fn system_alert_picks(
         failed_units,
         service_mem_limit,
         service_mems,
+        service_cpu_limit,
+        service_cpus,
         repeat: repeat_secs,
     } = limits;
     let load_limit = *load_limit;
@@ -1694,6 +1757,8 @@ pub fn system_alert_picks(
     let failed_units = failed_units.as_slice();
     let service_mem_limit = *service_mem_limit;
     let service_mems = service_mems.as_slice();
+    let service_cpu_limit = *service_cpu_limit;
+    let service_cpus = service_cpus.as_slice();
     let repeat_secs = *repeat_secs;
     let mut out = Vec::new();
     if let Some(limit) = load_limit {
@@ -2439,6 +2504,46 @@ pub fn system_alert_picks(
             out.push((
                 "system".to_string(),
                 format!("service memory back under {limit} MB"),
+                true,
+            ));
+        }
+    }
+    if let Some(limit) = service_cpu_limit {
+        let mut over: Vec<(String, f64)> = service_cpus
+            .iter()
+            .filter(|(_, pct)| *pct > limit)
+            .cloned()
+            .collect();
+        over.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let edge = alert_cycle_repeat(
+            &mut state.service_cpu_streak,
+            &mut state.service_cpu_firing,
+            !over.is_empty(),
+            &mut state.service_cpu_fired_secs,
+            repeat_secs,
+            interval_secs,
+        );
+        if edge == AlertEdge::Fire {
+            let named: Vec<String> = over
+                .iter()
+                .take(3)
+                .map(|(u, pct)| format!("{u} {pct:.0}%"))
+                .collect();
+            out.push((
+                "system".to_string(),
+                format!(
+                    "{} service(s) above {limit}% cpu for {}s — {}{}",
+                    over.len(),
+                    ALERT_CYCLES as u64 * interval_secs.max(1),
+                    named.join(", "),
+                    if over.len() > named.len() { "…" } else { "" }
+                ),
+                false,
+            ));
+        } else if edge == AlertEdge::Recover {
+            out.push((
+                "system".to_string(),
+                format!("service cpu back under {limit}%"),
                 true,
             ));
         }
@@ -3738,6 +3843,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -3819,6 +3926,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -3893,6 +4002,96 @@ mod tests {
     }
 
     #[test]
+    fn service_cpu_diffs_usage_into_percent_and_the_sentinel_fires() {
+        // the diff: one core burns 10_000_000 usec per second → 100%
+        let cur = [
+            ("hog.service".to_string(), 65_000_000u64),
+            ("quiet.service".to_string(), 200_000u64),
+        ]
+        .into_iter()
+        .collect();
+        let prev = [
+            ("hog.service".to_string(), 60_000_000u64),
+            ("quiet.service".to_string(), 100_000u64),
+        ]
+        .into_iter()
+        .collect();
+        let now = std::time::Instant::now();
+        let prev_at = now - std::time::Duration::from_secs(5);
+        let pcts = service_cpu_pcts_from(&cur, Some(&prev), Some(prev_at), now);
+        assert_eq!(pcts.len(), 2);
+        // hog: 5_000_000 usec / 5s = 1_000_000 usec/s = exactly one core
+        assert!((pcts.iter().find(|(u, _)| u == "hog.service").unwrap().1 - 100.0).abs() < 1e-9, "{pcts:?}");
+        // quiet: 100_000 / 5s = 20_000 usec/s = 2% of a core
+        assert!((pcts.iter().find(|(u, _)| u == "quiet.service").unwrap().1 - 2.0).abs() < 1e-9);
+        // first tick disarms; a zero dt (clock skew) does too
+        assert!(service_cpu_pcts_from(&cur, None, Some(prev_at), now).is_empty());
+        assert!(service_cpu_pcts_from(&cur, Some(&prev), None, now).is_empty());
+        assert!(service_cpu_pcts_from(&cur, Some(&prev), Some(now), now).is_empty());
+
+        // the sentinel: hog over 80% for the arming window fires, names
+        // itself, and recovers back under
+        let quiet = crate::platform::SystemStats::default();
+        let limits = |pcts: Vec<(String, f64)>| SysAlertLimits {
+            load: None,
+            mem_pct: None,
+            count: None,
+            proc_count: 0,
+            mounts: Vec::new(),
+            disk_pct: None,
+            net_limit: None,
+            net_rate: None,
+            psi_limit: None,
+            mem_avail_floor: None,
+            swap_pct_limit: None,
+            retrans_limit: None,
+            retrans_rate: None,
+            drop_limit: None,
+            drop_rate: None,
+            oom_limit: None,
+            oom_kills: None,
+            disk_eta_hours: None,
+            mem_eta_hours: None,
+            inodes_limit: None,
+            gpu_mem_pct_limit: None,
+            gpus: Vec::new(),
+            deleted_gb_limit: None,
+            deleted_files: Vec::new(),
+            deleted_total_mb: 0,
+            disk_busy_limit: None,
+            temp_limit: None,
+            zombie_limit: None,
+            zombie_count: 0,
+            dstate_limit: None,
+            dstate_count: 0,
+            failed_limit: None,
+            failed_units: Vec::new(),
+            service_mem_limit: None,
+            service_mems: Vec::new(),
+            service_cpu_limit: Some(80.0),
+            service_cpus: pcts,
+            repeat: None,
+        };
+        let mut state = SysAlertState::default();
+        let fires = system_alert_picks(&quiet, &mut state, &limits(vec![("hog.service".into(), 95.0)]), 3);
+        assert!(fires.is_empty(), "arming samples stay quiet: {fires:?}");
+        let fires = system_alert_picks(&quiet, &mut state, &limits(vec![("hog.service".into(), 95.0)]), 3);
+        assert!(fires.is_empty());
+        let fires = system_alert_picks(&quiet, &mut state, &limits(vec![("hog.service".into(), 95.0)]), 3);
+        assert!(fires.is_empty());
+        let fires = system_alert_picks(&quiet, &mut state, &limits(vec![("hog.service".into(), 95.0)]), 3);
+        assert!(fires.is_empty());
+        let fires = system_alert_picks(&quiet, &mut state, &limits(vec![("hog.service".into(), 95.0)]), 3);
+        assert_eq!(fires.len(), 1, "{fires:?}");
+        assert!(fires[0].1.contains("1 service(s) above 80% cpu"), "{fires:?}");
+        assert!(fires[0].1.contains("hog.service 95%"), "{fires:?}");
+        // back under → recovery edge
+        let recovers = system_alert_picks(&quiet, &mut state, &limits(vec![("hog.service".into(), 10.0)]), 3);
+        assert_eq!(recovers.len(), 1, "{recovers:?}");
+        assert!(recovers[0].1.contains("back under 80%"), "{recovers:?}");
+    }
+
+    #[test]
     fn system_alert_service_mem_fires_latches_and_recovers() {
         // one unit over the line, one under — the judge sorts and names
         let mems = |a: u64, b: u64| {
@@ -3937,6 +4136,8 @@ mod tests {
             failed_units: Vec::new(),
             service_mem_limit: Some(512),
             service_mems: mems,
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
         };
         let quiet = crate::platform::SystemStats::default();
@@ -4028,6 +4229,8 @@ mod tests {
             drop_rate,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4231,6 +4434,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4299,6 +4504,8 @@ mod tests {
                 drop_rate: None,
                 service_mem_limit: None,
                 service_mems: Vec::new(),
+                service_cpu_limit: None,
+                service_cpus: Vec::new(),
                 repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4378,6 +4585,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4451,6 +4660,8 @@ mod tests {
             oom_kills: Some(kills),
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4585,6 +4796,8 @@ mod tests {
                 drop_rate: None,
                 service_mem_limit: None,
                 service_mems: Vec::new(),
+                service_cpu_limit: None,
+                service_cpus: Vec::new(),
                 repeat: None,
                 disk_busy_limit: None,
                 temp_limit: None,
@@ -4685,6 +4898,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4792,6 +5007,8 @@ mod tests {
                 drop_rate: None,
                 service_mem_limit: None,
                 service_mems: Vec::new(),
+                service_cpu_limit: None,
+                service_cpus: Vec::new(),
                 repeat: None,
                 disk_busy_limit: None,
                 temp_limit: None,
@@ -4900,6 +5117,8 @@ mod tests {
             deleted_total_mb: 0,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5039,6 +5258,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5170,6 +5391,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5255,6 +5478,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: busy_limit,
             temp_limit: None,
@@ -5339,6 +5564,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit,
@@ -5408,6 +5635,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5484,6 +5713,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5567,6 +5798,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5776,6 +6009,8 @@ mod tests {
             drop_rate: None,
             service_mem_limit: None,
             service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
