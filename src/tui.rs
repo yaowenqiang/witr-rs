@@ -5908,6 +5908,7 @@ fn containers_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Fram
     let has_thr = app.throttle_pct.values().any(|v| *v > 0.0);
     let has_oom = app.containers.iter().any(|c| c.oom_kills.is_some());
     let has_compose = app.containers.iter().any(|c| c.compose.is_some());
+    let has_service = app.containers.iter().any(|c| c.service.is_some());
     let has_io = app
         .container_io_rate
         .values()
@@ -5945,6 +5946,10 @@ fn containers_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Fram
     if has_compose {
         header.push(Cell::from("Compose"));
         widths.push(Constraint::Length(16));
+    }
+    if has_service {
+        header.push(Cell::from("Service"));
+        widths.push(Constraint::Length(22));
     }
     if has_pod {
         header.push(Cell::from("Pod"));
@@ -6010,6 +6015,9 @@ fn containers_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Fram
                 cells.push(Cell::from(
                     c.compose.clone().unwrap_or_else(|| "-".into()),
                 ));
+            }
+            if has_service {
+                cells.push(Cell::from(c.service.clone().unwrap_or_else(|| "-".into())));
             }
             if has_pod {
                 cells.push(Cell::from(c.pod.clone().unwrap_or_else(|| "-".into())));
@@ -10670,6 +10678,7 @@ mod tests {
     oom_kills: None,
     io_by_device: None,
     compose: None,
+    service: None,
     io_read_bytes: None,
     io_write_bytes: None,
         };
@@ -10717,6 +10726,7 @@ mod tests {
         oom_kills: None,
         io_by_device: None,
         compose: None,
+        service: None,
         io_read_bytes: None,
         io_write_bytes: None,
             },
@@ -10738,6 +10748,7 @@ mod tests {
         oom_kills: None,
         io_by_device: None,
         compose: None,
+        service: None,
         io_read_bytes: None,
         io_write_bytes: None,
             },
@@ -10861,6 +10872,7 @@ mod tests {
     oom_kills: None,
     io_by_device: None,
     compose: None,
+    service: None,
     io_read_bytes: None,
     io_write_bytes: None,
         };

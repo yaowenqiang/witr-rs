@@ -172,6 +172,13 @@ pub struct Container {
     /// its labels. None outside compose.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compose: Option<String>,
+    /// The systemd unit whose cgroup subtree carries this container
+    /// ("/system.slice/prometheus.service/libpod-x.scope" →
+    /// "prometheus.service") — quadlet and unit-managed runtimes; plain
+    /// docker scopes sit directly under system.slice and stay None.
+    /// Linux cgroup v2 only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     /// Cumulative cgroup CPU-throttle time (usec) — Linux reads
     /// cpu.stat's throttled_usec for the container's cgroup. None off
     /// Linux / off cgroup v2 / when no container pid was found to supply
@@ -503,6 +510,7 @@ mod tests {
     oom_kills: None,
     io_by_device: None,
     compose: None,
+    service: None,
     io_read_bytes: None,
     io_write_bytes: None,
         }

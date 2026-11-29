@@ -10230,6 +10230,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             mem_used_mb: used,
             mem_total_mb: total,
             compose: None,
+            service: None,
             io_read_bytes: None,
             io_write_bytes: None,
             throttled_usec: None,

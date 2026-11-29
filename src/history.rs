@@ -6206,6 +6206,7 @@ mod tests {
             mem_used_mb: used,
             mem_total_mb: total,
             compose: None,
+            service: None,
             io_read_bytes: None,
             io_write_bytes: None,
             throttled_usec: None,
@@ -6292,6 +6293,7 @@ mod tests {
     oom_kills: None,
     io_by_device: None,
     compose: None,
+    service: None,
     io_read_bytes: None,
     io_write_bytes: None,
         };

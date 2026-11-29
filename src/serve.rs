@@ -1197,13 +1197,16 @@ fn render_container_metrics(out: &mut String, containers: &[crate::model::Contai
     let mut said: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
     for c in containers {
         container_family_meta(out, &mut said, "info");
+        // the owning unit rides every container series as a label (empty
+        // when unattributed — uniform label sets per family)
         out.push_str(&format!(
-            "witr_container_info{{runtime=\"{}\",id=\"{}\",name=\"{}\",image=\"{}\",state=\"{}\"}} 1\n",
+            "witr_container_info{{runtime=\"{}\",id=\"{}\",name=\"{}\",image=\"{}\",state=\"{}\",service=\"{}\"}} 1\n",
             label_escape(&c.runtime),
             label_escape(&c.id),
             label_escape(&c.name),
             label_escape(&c.image),
             label_escape(&c.state),
+            label_escape(c.service.as_deref().unwrap_or_default()),
         ));
         if let Some(cpu) = c.cpu_pct {
             container_family_meta(out, &mut said, "cpu_percent");
@@ -2204,6 +2207,7 @@ mod tests {
             mem_used_mb: Some(64),
             mem_total_mb: Some(512),
             compose: None,
+            service: None,
             io_read_bytes: None,
             io_write_bytes: None,
             throttled_usec: None,
@@ -2295,6 +2299,7 @@ mod tests {
             mem_used_mb: None,
             mem_total_mb: None,
             compose: None,
+            service: None,
             io_read_bytes: None,
             io_write_bytes: None,
             throttled_usec: None,
@@ -2302,6 +2307,8 @@ mod tests {
             io_by_device: None,
         };
         let mut web = c("abc123def456fullid", "web");
+        // quadlet-style attribution rides the info series as a label
+        web.service = Some("web.service".into());
         // everything the sweeps merged in: stats + cgroup pressure
         web.cpu_pct = Some(12.5);
         web.mem_used_mb = Some(1);
@@ -2313,6 +2320,9 @@ mod tests {
         let containers = vec![web, c("ffffffffffffnostat", "idle")];
         let mut out = String::new();
         render_container_metrics(&mut out, &containers);
+        // the info series carries the owning-unit label; the lean
+        // cpu/mem gauges keep their identity
+        assert!(out.contains("service=\"web.service\"} 1"), "{out}");
         assert!(
             out.contains("witr_container_cpu_percent{runtime=\"docker\",id=\"abc123def456fullid\",name=\"web\"} 12.50"),
             "{out}"
@@ -2333,7 +2343,10 @@ mod tests {
         assert_eq!(out.matches("# TYPE witr_container_throttled_seconds_total").count(), 1);
         // info series: every container, one each
         assert_eq!(out.matches("witr_container_info{").count(), 2);
-        assert!(out.contains("name=\"idle\",image=\"alpine\",state=\"running\"} 1"), "{out}");
+        assert!(
+            out.contains("name=\"idle\",image=\"alpine\",state=\"running\",service=\"\"} 1"),
+            "{out}"
+        );
         // no sample → no cpu/mem series for that container
         assert!(!out.contains("name=\"idle\"} 12"), "{out}");
         // pressure fields absent → their series and HELP blocks stay absent

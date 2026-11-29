@@ -334,6 +334,53 @@ fn parse_vmstat_oom(text: &str) -> Option<u64> {
 /// and read memory.current + cpu.stat's usage_usec per unit — pure file
 /// reads, no systemd CLI (the slice directory name IS the unit name).
 /// Only cgroup v2; empty on v1 or when nothing is populated.
+/// The owning systemd unit for a cgroup path: a middle `.service`
+/// segment ("/system.slice/prometheus.service/libpod-x.scope" →
+/// "prometheus.service"). The leaf never counts — a plain unit path
+/// (nginx.service) would otherwise attribute to itself. Pure.
+fn cgroup_owner_unit(path: &str) -> Option<String> {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let body = segs.get(..segs.len().saturating_sub(1))?;
+    body.iter()
+        .find(|s| s.ends_with(".service"))
+        .map(|s| s.to_string())
+}
+
+/// Container id (12 chars) → owning unit, from the container processes'
+/// cgroup paths — the same walk the pressure sweep does, but keyed for
+/// the Containers page's Service column.
+pub fn container_service_map() -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(_pid) = entry.file_name().to_string_lossy().parse::<Pid>() else {
+            continue;
+        };
+        let Some(cg) = read_ok(&entry.path().join("cgroup")) else {
+            continue;
+        };
+        let Some(path) = cg.lines().find_map(|l| l.strip_prefix("0::")) else {
+            continue;
+        };
+        let path = path.trim();
+        let Some((runtime, id)) = classify_cgroup(path) else {
+            continue;
+        };
+        // a plain systemd unit classification is not a container
+        if runtime == "systemd" {
+            continue;
+        }
+        let Some(unit) = cgroup_owner_unit(path) else {
+            continue;
+        };
+        let key: String = id.chars().take(12).collect();
+        out.entry(key).or_insert(unit);
+    }
+    out
+}
+
 pub fn service_cgroup_resources() -> std::collections::HashMap<String, (u64, u64)> {
     let mut out = std::collections::HashMap::new();
     let root = std::path::Path::new("/sys/fs/cgroup/system.slice");
@@ -2227,6 +2274,36 @@ fn classify_cgroup(path: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cgroup_owner_unit_names_the_middle_service_segment() {
+        // quadlet-style: the unit wraps the container scope
+        assert_eq!(
+            cgroup_owner_unit("/system.slice/prometheus.service/libpod-abc.scope"),
+            Some("prometheus.service".to_string())
+        );
+        // nested deeper still finds it
+        assert_eq!(
+            cgroup_owner_unit("/system.slice/web.service/docker-abc.scope/child"),
+            Some("web.service".to_string())
+        );
+        // a plain unit path never attributes to itself (the leaf is
+        // excluded)
+        assert_eq!(cgroup_owner_unit("/system.slice/nginx.service"), None);
+        // a unit's task-group path would name the unit — but classify
+        // never hands one over (no container id), so the helper's
+        // mechanical answer is fine to keep
+        assert_eq!(
+            cgroup_owner_unit("/system.slice/nginx.service/tasks"),
+            Some("nginx.service".to_string())
+        );
+        // plain docker sits directly under system.slice — unattributed
+        assert_eq!(cgroup_owner_unit("/system.slice/docker-abc.scope"), None);
+        // k8s pod paths carry no unit segment
+        assert_eq!(cgroup_owner_unit("/kubelet/kubepods/burstable/podabc/xyz"), None);
+        assert_eq!(cgroup_owner_unit(""), None);
+        assert_eq!(cgroup_owner_unit("/"), None);
+    }
+
     #[test]
     fn cgroup_cpu_stat_takes_the_usage_line() {
         let stat = "usage_usec 19476239407\nuser_usec 123\nsystem_usec 456\nnr_periods 7\n";

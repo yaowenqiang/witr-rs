@@ -52,6 +52,15 @@ pub fn enumerate_containers() -> Vec<Container> {
             out.push(c);
         }
     }
+    // the owning unit rides the cgroup walk where the platform can see
+    // it — quadlet-style deployments name their unit in the path
+    let services = container_service_map();
+    for c in out.iter_mut() {
+        let key: String = c.id.chars().take(12).collect();
+        if let Some(unit) = services.get(&key) {
+            c.service = Some(unit.clone());
+        }
+    }
     // running first, then by runtime and name
     out.sort_by(|a, b| {
         let ar = a.state != "running";
@@ -61,6 +70,19 @@ pub fn enumerate_containers() -> Vec<Container> {
             .then(a.name.cmp(&b.name))
     });
     out
+}
+
+/// Container id (12 chars) → the systemd unit whose cgroup subtree
+/// carries it. Linux cgroup v2 only; empty elsewhere.
+pub fn container_service_map() -> std::collections::HashMap<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::container_service_map()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::collections::HashMap::new()
+    }
 }
 
 /// The compose project from a container's labels, however the runtime
@@ -117,6 +139,7 @@ pub fn parse_container_line(line: &str, runtime: &str) -> Option<Container> {
         mem_used_mb: None,
         mem_total_mb: None,
         compose: compose_project_of(&v),
+        service: None,
         io_read_bytes: None,
         io_write_bytes: None,
 throttled_usec: None,
