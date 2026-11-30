@@ -3209,6 +3209,16 @@ pub fn grafana_dashboard() -> serde_json::Value {
         Some(100.0),
         &[("{{unit}}", "topk(5, rate(witr_service_cpu_time_seconds_total[5m]) * 100)")],
     );
+    add(
+        "Service disk I/O (top 5 units)",
+        0, 101, 24, 8,
+        "Bps",
+        None,
+        &[
+            ("{{unit}} read", "topk(5, rate(witr_service_io_bytes_total{direction=\"read\"}[5m]))"),
+            ("{{unit}} write", "topk(5, rate(witr_service_io_bytes_total{direction=\"write\"}[5m]))"),
+        ],
+    );
 
     serde_json::json!({
         "id": null,
@@ -3411,6 +3421,14 @@ pub fn alert_rules_yaml() -> String {
             "warning",
             "Systemd service above 80% of one core",
             "{{ $labels.unit }} has burned {{ $value | humanize }} cores (rate over 5m) for 10m — the unit's whole process tree; the runaway service that eats every core surfaces here.",
+        ),
+        (
+            "WitrServiceIoHigh",
+            "sum by (unit) (rate(witr_service_io_bytes_total[5m])) > 104857600",
+            "10m",
+            "warning",
+            "Systemd service above 100 MB/s disk",
+            "{{ $labels.unit }} has pushed {{ $value | humanize }}B/s through the disk for 10m (read+write rate) — the answer to \"the disk is busy, but who is hammering it\".",
         ),
         (
             "WitrContainerCpuHigh",
@@ -5258,6 +5276,7 @@ mod tests {
             "witr_machine_failed_units",
             "witr_service_memory_bytes",
             "witr_service_cpu_time_seconds_total",
+            "witr_service_io_bytes_total",
             "witr_machine_fs_inode_used_percent",
             "witr_machine_gpu_memory_total_bytes",
             "witr_machine_deleted_reclaimable_bytes",

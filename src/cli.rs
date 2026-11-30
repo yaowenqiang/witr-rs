@@ -1130,6 +1130,16 @@ pub struct Cli {
     pub alert_service_cpu: Option<f64>,
 
     #[arg(
+        long = "alert-service-io",
+        value_name = "MB/S",
+        help = t(
+            "服务磁盘哨兵：任一 systemd 服务的 cgroup 磁盘吞吐（io.stat 差分，读 + 写 MB/s）连续 5 次采样超过该值即触发，详情按吞吐点名单元——disk-busy 喊\"vda 87% busy\"，这个接着答\"是哪个服务在打盘\"；CPU/内存哨兵的磁盘孪生。Linux systemd 独有；--check 用隔 1 秒双采样差分判定。TUI、--watch 和 --check",
+            "Service-disk sentinel: fire when any systemd service's cgroup disk throughput (io.stat diffed, read + write MB/s) exceeds this value for 5 consecutive samples, the detail naming units by throughput — disk-busy shouts \"vda 87% busy\", this one answers \"which service is hammering the disk\"; the disk twin of the cpu/memory service sentinels. Linux systemd only; --check judges from two samples one second apart. TUI, --watch and --check"
+        )
+    )]
+    pub alert_service_io: Option<f64>,
+
+    #[arg(
         long = "alert-net",
         value_name = "MB/S",
         help = t(

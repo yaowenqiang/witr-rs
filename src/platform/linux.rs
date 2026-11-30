@@ -346,6 +346,35 @@ fn cgroup_owner_unit(path: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Per-service cgroup disk I/O: (unit → cumulative read/write bytes)
+/// from each unit's io.stat — the --services IO column's raw input and
+/// the --alert-service-io sentinel's counter sweep. Linux cgroup v2
+/// only; empty elsewhere.
+pub fn service_cgroup_io() -> std::collections::HashMap<String, (u64, u64)> {
+    let mut out = std::collections::HashMap::new();
+    let root = std::path::Path::new("/sys/fs/cgroup/system.slice");
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(unit) = fname.to_str() else {
+            continue;
+        };
+        if !unit.ends_with(".service") {
+            continue;
+        }
+        let Some(text) = read_ok(&entry.path().join("io.stat")) else {
+            continue;
+        };
+        let (r, w) = parse_io_stat(&text);
+        if r > 0 || w > 0 {
+            out.insert(unit.to_string(), (r, w));
+        }
+    }
+    out
+}
+
 /// Container id (12 chars) → owning unit, from the container processes'
 /// cgroup paths — the same walk the pressure sweep does, but keyed for
 /// the Containers page's Service column.

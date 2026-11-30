@@ -453,6 +453,11 @@ struct TuiApp {
     alert_service_mem: Option<u64>,
     /// --alert-service-cpu: service cgroup cpu percent threshold
     alert_service_cpu: Option<f64>,
+    /// (unit, read B/s, write B/s) — the io diff's byproduct, feeding
+    /// the Services tab's IO column when the sentinel arms it
+    service_io_rates: Vec<(String, f64, f64)>,
+    /// --alert-service-io: service cgroup disk throughput threshold (MB/s)
+    alert_service_io: Option<f64>,
     /// --alert-net: machine-wide rx+tx throughput threshold (MB/s)
     alert_net: Option<u64>,
     /// --alert-psi: PSI "full" stall percent threshold (Linux only)
@@ -733,6 +738,7 @@ pub struct Seed {
     pub alert_service_mem: Option<u64>,
     /// --alert-service-cpu: service cgroup cpu percent threshold
     pub alert_service_cpu: Option<f64>,
+    pub alert_service_io: Option<f64>,
     /// --alert-net: machine-wide rx+tx throughput threshold (MB/s)
     pub alert_net: Option<u64>,
     /// --alert-psi: PSI "full" stall percent threshold (Linux only)
@@ -824,6 +830,7 @@ impl Clone for Seed {
             alert_failed_units: self.alert_failed_units,
             alert_service_mem: self.alert_service_mem,
             alert_service_cpu: self.alert_service_cpu,
+            alert_service_io: self.alert_service_io,
             alert_net: self.alert_net,
             alert_psi: self.alert_psi,
             alert_mem_avail_mb: self.alert_mem_avail_mb,
@@ -933,6 +940,7 @@ impl Seed {
         self.alert_failed_units = cli.alert_failed_units;
         self.alert_service_mem = cli.alert_service_mem;
         self.alert_service_cpu = cli.alert_service_cpu;
+        self.alert_service_io = cli.alert_service_io;
         self.alert_container_cpu = cli.alert_container_cpu;
         self.alert_container_mem_pct = cli.alert_container_mem_pct;
         self.alert_net = cli.alert_net;
@@ -997,6 +1005,7 @@ impl TuiApp {
         let mut app = TuiApp {
             platform,
             tab: Tab::Processes,
+            service_io_rates: Vec::new(),
             focus: Focus::Table,
             procs: Vec::new(),
             sockets: Vec::new(),
@@ -1095,6 +1104,7 @@ impl TuiApp {
             alert_failed_units: seed.alert_failed_units,
             alert_service_mem: seed.alert_service_mem,
             alert_service_cpu: seed.alert_service_cpu,
+            alert_service_io: seed.alert_service_io,
             alert_net: seed.alert_net,
             alert_psi: seed.alert_psi,
             alert_mem_avail_mb: seed.alert_mem_avail_mb,
@@ -1410,6 +1420,7 @@ impl TuiApp {
         self.alert_failed_units = seed.alert_failed_units;
         self.alert_service_mem = seed.alert_service_mem;
         self.alert_service_cpu = seed.alert_service_cpu;
+        self.alert_service_io = seed.alert_service_io;
         self.alert_container_cpu = seed.alert_container_cpu;
         self.alert_container_mem_pct = seed.alert_container_mem_pct;
         self.alert_net = seed.alert_net;
@@ -1604,6 +1615,7 @@ impl TuiApp {
                     || self.alert_failed_units.is_some()
                     || self.alert_service_mem.is_some()
                     || self.alert_service_cpu.is_some()
+                    || self.alert_service_io.is_some()
                     || self.alert_net.is_some()
                     || self.alert_psi.is_some()
                     || self.alert_mem_avail_mb.is_some()
@@ -1678,6 +1690,12 @@ impl TuiApp {
                     } else {
                         Vec::new()
                     };
+                    // the io diff also feeds the Services tab's IO column
+                    self.service_io_rates = if self.alert_service_io.is_some() {
+                        crate::history::service_io_rates(&mut self.sys_alert)
+                    } else {
+                        Vec::new()
+                    };
                     let limits = crate::history::SysAlertLimits {
                         load: self.alert_load,
                         mem_pct: self.alert_mem_pct,
@@ -1737,6 +1755,12 @@ impl TuiApp {
                         },
                         service_cpu_limit: self.alert_service_cpu,
                         service_cpus,
+                        service_io_limit: self.alert_service_io,
+                        service_ios: self
+                            .service_io_rates
+                            .iter()
+                            .map(|(u, r, w)| (u.clone(), (r + w) / 1_048_576.0))
+                            .collect(),
                         repeat: self.alert_repeat,
                     };
                     let mut sys_picks = crate::history::system_alert_picks(
@@ -6068,31 +6092,41 @@ fn service_state_style(s: &crate::model::Service) -> Style {
 /// systemd only — "-" elsewhere), the "which unit is eating the box"
 /// columns the process table gets for free.
 fn services_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Frame<'_>) {
+    // the IO column rides the --alert-service-io diff when it's running
+    // (the sweep pays for itself then) — hidden when nothing has moved
+    let has_io = app
+        .service_io_rates
+        .iter()
+        .any(|(_, r, w)| *r > 0.0 || *w > 0.0);
     let cols = [
         ("n", "Name", ServiceSort::Name),
         ("m", "Manager", ServiceSort::Manager),
         ("s", "State", ServiceSort::State),
         ("p", "PID", ServiceSort::Pid),
     ];
-    let header = Row::new(
-        cols.iter()
-            .map(|(key, name, col)| {
-                let mut title = format!("{key}:{name}");
-                if app.service_sort == Some(*col) {
-                    title.push_str(if app.service_sort_desc { " ↓" } else { " ↑" });
-                }
-                Cell::from(title)
-            })
-            .chain(std::iter::once(Cell::from("Description")))
-            .collect::<Vec<_>>(),
-    )
-    .style(Style::new().fg(ACCENT).bold());
+    let mut header: Vec<Cell> = cols
+        .iter()
+        .map(|(key, name, col)| {
+            let mut title = format!("{key}:{name}");
+            if app.service_sort == Some(*col) {
+                title.push_str(if app.service_sort_desc { " ↓" } else { " ↑" });
+            }
+            Cell::from(title)
+        })
+        .collect();
+    header.push(Cell::from("Mem"));
+    header.push(Cell::from("CPU-time"));
+    if has_io {
+        header.push(Cell::from("IO"));
+    }
+    header.push(Cell::from("Description"));
+    let header = Row::new(header).style(Style::new().fg(ACCENT).bold());
     let rows: Vec<Row> = app
         .service_view
         .iter()
         .filter_map(|&i| app.services.get(i))
         .map(|s| {
-            Row::new([
+            let mut cells = vec![
                 Cell::from(s.name.clone()),
                 Cell::from(s.manager.clone()),
                 Cell::from(s.state.clone()).style(service_state_style(s)),
@@ -6107,19 +6141,39 @@ fn services_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Frame<
                         .map(|us| crate::util::fmt_age((us / 1_000_000) as i64))
                         .unwrap_or_else(|| "-".into()),
                 ),
-                Cell::from(s.desc.clone()),
-            ])
+            ];
+            if has_io {
+                let key = &s.name;
+                let cell = match app
+                    .service_io_rates
+                    .iter()
+                    .find(|(u, _, _)| u == key)
+                {
+                    Some((_, r, w)) if *r > 0.0 || *w > 0.0 => Cell::from(format!(
+                        "{} {}",
+                        crate::util::fmt_bytes(*r as u64),
+                        crate::util::fmt_bytes(*w as u64)
+                    )),
+                    _ => Cell::from("-"),
+                };
+                cells.push(cell);
+            }
+            cells.push(Cell::from(s.desc.clone()));
+            Row::new(cells)
         })
         .collect();
-    let widths = [
+    let mut widths = vec![
         Constraint::Min(28),
         Constraint::Length(9),
         Constraint::Length(16),
         Constraint::Length(8),
         Constraint::Length(8),
         Constraint::Length(10),
-        Constraint::Min(24),
     ];
+    if has_io {
+        widths.push(Constraint::Length(14));
+    }
+    widths.push(Constraint::Min(24));
     let table = Table::new(rows, widths)
         .header(header)
         .column_spacing(3)
@@ -11270,6 +11324,7 @@ mod tests {
                 alert_port: Vec::new(),
                 alert_service_mem: None,
                 alert_service_cpu: None,
+                alert_service_io: None,
                 alert_repeat: None,
                 alert_load: None,
                 alert_mem_pct: None,
