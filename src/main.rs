@@ -4341,6 +4341,15 @@ pub(crate) fn diff_users(
     join_diff(fold(base), fold(other), metric, count)
 }
 
+/// Drop the samples older than `cutoff` (unix secs) — `--agg --since 6h`
+/// slices every board's input the same way, so "only look at this much
+/// of the recording" is one rule for all five.
+pub(crate) fn slice_window<T>(items: &mut Vec<T>, cutoff: Option<i64>, at: impl Fn(&T) -> i64) {
+    if let Some(c) = cutoff {
+        items.retain(|s| at(s) >= c);
+    }
+}
+
 /// One `--events-digest` row: a sentinel's tally over the window.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DigestRow {
@@ -6115,6 +6124,7 @@ fn main() {
     if since_secs.is_some()
         && cli.replay.is_none()
         && cli.events_digest.is_none()
+        && cli.agg.is_none()
         && !cli.interactive
     {
         let on_tui_terminal =
@@ -6365,6 +6375,8 @@ fn main() {
                 std::process::exit(5);
             }
         };
+        // --since slices every board's input to the recent window
+        let cutoff = since_secs.map(|s| util::now_unix() - s as i64);
         // --agg --check: the sentinel replay — walk the machine samples
         // and report every excursion, with the fire estimate. The
         // per-process thresholds can't replay (the recording's process
@@ -6394,7 +6406,12 @@ fn main() {
                     eprintln!("--agg {path}: {e}");
                     std::process::exit(5);
                 }
-            };
+            };            let mut points = points;
+            slice_window(&mut points, cutoff, |p| p.at);
+            if points.is_empty() {
+                eprintln!("--agg {path}: no machine samples in the requested window --since");
+                std::process::exit(5);
+            }
             let (episodes, not_judgeable) = replay_check(&points, &cli);
             if cli.json {
                 let doc = serde_json::json!({
@@ -6432,7 +6449,12 @@ fn main() {
                     eprintln!("--agg {path}: {e}");
                     std::process::exit(5);
                 }
-            };
+            };            let mut points = points;
+            slice_window(&mut points, cutoff, |p| p.at);
+            if points.is_empty() {
+                eprintln!("--agg {path}: no machine samples in the requested window --since");
+                std::process::exit(5);
+            }
             let w = machine_window(&points);
             if cli.json {
                 let doc = serde_json::json!({
@@ -6454,10 +6476,11 @@ fn main() {
             std::process::exit(0);
         }
 
-        let samples = parse_record_processes(&text);
+        let mut samples = parse_record_processes(&text);
+        slice_window(&mut samples, cutoff, |s| s.at);
         if samples.is_empty() {
             eprintln!(
-                "--agg {path}: no process rows (is this a --record file? .csv or .jsonl)"
+                "--agg {path}: no process rows in the requested window --since"
             );
             std::process::exit(5);
         }
@@ -9445,6 +9468,21 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_compare_markdown(&rows);
         assert!(md.starts_with("| NAME | STATUS |"), "{md}");
         assert!(render::render_compare(&[], &p).contains("nothing to compare"));
+    }
+
+    #[test]
+    fn slice_window_drops_samples_older_than_the_cutoff() {
+        let mut stamps: Vec<(i64, &str)> = vec![
+            (1000, "old"),
+            (2000, "kept"),
+            (3000, "new"),
+        ];
+        slice_window(&mut stamps, Some(2000), |s| s.0);
+        assert_eq!(stamps, vec![(2000, "kept"), (3000, "new")]);
+        // no cutoff → nothing drops (the default board keeps the whole file)
+        let mut all = vec![(1000, "old"), (2000, "new")];
+        slice_window(&mut all, None, |s| s.0);
+        assert_eq!(all.len(), 2);
     }
 
     #[test]
