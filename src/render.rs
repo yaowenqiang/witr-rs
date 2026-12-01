@@ -1009,6 +1009,17 @@ pub fn render_top_by_user(
     out
 }
 
+/// The listener detail cell: owners as "name (pid N), name (pid N)" —
+/// "unclaimed" when nothing could be attributed (a port that opened
+/// between process sweeps still alerts; it just can't name its owner).
+pub fn listener_owner(l: &crate::snapshot::Listener) -> String {
+    if l.who.is_empty() {
+        "unclaimed".to_string()
+    } else {
+        l.who.join(", ")
+    }
+}
+
 /// The `--agg` board: one row per (pid, identity) across a recording's
 /// window — samples seen, CPU mean/peak/integral, RSS mean/peak. The
 /// integral is the honest rank: a process that hogged 90% for five

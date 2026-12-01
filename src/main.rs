@@ -600,6 +600,9 @@ struct FleetSample {
     /// first — the fleet --alert-service-mem sentinel's input and the
     /// fleet --sys services line. Empty from servers predating the field.
     service_mems: Vec<(String, u64)>,
+    /// The far host's LISTEN set — the fleet --alert-listen-change
+    /// sentinel's edge input (v0.89 peers; older servers parse empty).
+    listeners: Vec<(String, u16, String)>,
     /// Held-deleted space total + the biggest holders, per the far host's
     /// own walk — the fleet --alert-deleted-gb sentinel's input.
     deleted_reclaimable_mb: u64,
@@ -652,6 +655,24 @@ fn parse_system_snapshot(doc: &serde_json::Value) -> Option<FleetSample> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|u| u.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let listeners = s
+        .get("listeners")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| {
+                    Some((
+                        l.get("proto")?.as_str()?.to_string(),
+                        l.get("port")?.as_u64()? as u16,
+                        l.get("who")
+                            .and_then(|w| w.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                    ))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -764,6 +785,7 @@ fn parse_system_snapshot(doc: &serde_json::Value) -> Option<FleetSample> {
         nics,
         failed_units,
         service_mems,
+        listeners,
         deleted_reclaimable_mb,
         deleted_files,
         mounts,
@@ -957,6 +979,10 @@ fn fleet_alert_picks(
         service_cpus: Vec::new(),
         service_io_limit: None,
         service_ios: Vec::new(),
+        // the snapshot carries the far host's LISTEN set (v0.89 peers) —
+        // the edge judge diffs it here; older peers parse to an empty
+        // list, which seeds an honest baseline
+        listeners: sample.listeners.clone(),
         repeat: cli.alert_repeat,
     };
     history::system_alert_picks(&sample.stats, st, &limits, interval)
@@ -2159,6 +2185,20 @@ fn run_check_once(platform: &dyn Platform, cli: &cli::Cli) -> i32 {
     } else {
         Vec::new()
     };
+    // the listen edge needs a baseline: sweep the LISTEN set now (the
+    // judging sweep happens below, alongside the rate thresholds)
+    let listen_baseline: std::collections::HashSet<(String, u16)> =
+        if cli.alert_listen_change {
+            crate::snapshot::to_listeners(
+                &crate::platform::get().list_all_sockets().unwrap_or_default(),
+                &[],
+            )
+            .into_iter()
+            .map(|l| (l.proto, l.port))
+            .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
     // the cpu sentinel is a rate: two sweeps one second apart, the
     // --check convention every rate threshold shares
     let service_ios = if cli.alert_service_io.is_some() {
@@ -2216,6 +2256,19 @@ fn run_check_once(platform: &dyn Platform, cli: &cli::Cli) -> i32 {
         &service_mems,
         &service_cpus,
         &service_ios,
+        // the listen edge: this sweep's set minus the baseline
+        &if cli.alert_listen_change {
+            crate::snapshot::to_listeners(
+                &crate::platform::get().list_all_sockets().unwrap_or_default(),
+                &[],
+            )
+            .into_iter()
+            .filter(|l| !listen_baseline.contains(&(l.proto.clone(), l.port)))
+            .map(|l| (l.proto.clone(), l.port, crate::render::listener_owner(&l)))
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        },
         net_rate,
         drop_rate,
         retrans_rate,
@@ -2689,6 +2742,9 @@ fn machine_check_lines(
     // (unit, MB/s) pairs from the same two sweeps — the io sentinel's
     // --check input
     service_ios: &[(String, f64)],
+    // (proto, port, owners) that appeared since the baseline sweep —
+    // pre-diffed by the caller, which holds the seen set
+    new_listeners: &[(String, u16, String)],
     net_rate: Option<f64>,
     drop_rate: Option<f64>,
     retrans_rate: Option<f64>,
@@ -2957,6 +3013,22 @@ fn machine_check_lines(
             ));
         }
     }
+    if cli.alert_listen_change && !new_listeners.is_empty() {
+        let named: Vec<String> = new_listeners
+            .iter()
+            .take(3)
+            .map(|(proto, port, who)| {
+                let owner = if who.is_empty() { "unclaimed" } else { who };
+                format!("{}:{port} — {owner}", proto.to_lowercase())
+            })
+            .collect();
+        out.push(format!(
+            "{} new listener(s) — {}{}",
+            new_listeners.len(),
+            named.join(", "),
+            if new_listeners.len() > named.len() { "…" } else { "" }
+        ));
+    }
     out
 }
 
@@ -2984,6 +3056,16 @@ fn run_check_fleet(bases: &[String], cli: &cli::Cli) -> i32 {
         if let Ok((_, Some(sample))) = r {
             let st = states.entry(base).or_default();
             let _ = fleet_rates(cli, &sample, st);
+            // the listen edge seeds from this first sweep too
+            if cli.alert_listen_change {
+                st.listen_seen = Some(
+                    sample
+                        .listeners
+                        .iter()
+                        .map(|(p, port, _)| (p.clone(), *port))
+                        .collect(),
+                );
+            }
         }
     }
     std::thread::sleep(Duration::from_secs(1));
@@ -2996,6 +3078,18 @@ fn run_check_fleet(bases: &[String], cli: &cli::Cli) -> i32 {
                 let st = states.entry(base.clone()).or_default();
                 let (net_rate, drop_rate, retrans_rate, oom_window) =
                     fleet_rates(cli, &sample, st);
+                // the listen edge: this fetch's set minus the seeded one
+                let new_listeners = if cli.alert_listen_change {
+                    let seen = st.listen_seen.get_or_insert_with(Default::default);
+                    sample
+                        .listeners
+                        .iter()
+                        .filter(|(p, port, _)| !seen.contains(&(p.clone(), *port)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 let zombie_count = state_count(&procs, &["Z"]);
                 let dstate_count = state_count(&procs, &["D", "U"]);
                 for detail in machine_check_lines(
@@ -3017,6 +3111,8 @@ fn run_check_fleet(bases: &[String], cli: &cli::Cli) -> i32 {
                     // likewise
                     &[],
                     &[],
+                    // the fleet listen edge works: sweep 1 seeded the set
+                    &new_listeners,
                     net_rate,
                     drop_rate,
                     retrans_rate,
@@ -8271,6 +8367,23 @@ fn main() {
                         } else {
                             Vec::new()
                         };
+                        let listeners = if cli.alert_listen_change {
+                            let procs = &procs;
+                            let socks = platform.list_all_sockets().unwrap_or_default();
+                            let mut ls = crate::snapshot::to_listeners(&socks, procs);
+                            ls.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.proto.cmp(&b.proto)));
+                            ls.into_iter()
+                                .map(|l| {
+                                    (
+                                        l.proto.clone(),
+                                        l.port,
+                                        crate::render::listener_owner(&l),
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let service_ios = if cli.alert_service_io.is_some() {
                             // the judge reads MB/s; the sampler keeps bytes/s
                             history::service_io_rates(&mut sys_alert)
@@ -8324,6 +8437,7 @@ fn main() {
                             service_cpus,
                             service_io_limit: cli.alert_service_io,
                             service_ios,
+                            listeners,
                             repeat: cli.alert_repeat,
                         };
                         let mut sys_picks = history::system_alert_picks(
@@ -10206,6 +10320,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             "50",
             "--alert-service-io",
             "512",
+            "--alert-listen-change",
         ]);
         let stats = crate::platform::SystemStats {
             temp: Some(("acpitz".into(), 85.0)),
@@ -10264,12 +10379,13 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             &[("leaky.service".to_string(), 850.0), ("busy.service".to_string(), 120.0)],
             // io sentinel inputs (the double sweep when armed)
             &[("leaky.service".to_string(), 640.0)],
+            &[("tcp".to_string(), 8443u16, "python3 (pid 6666)".to_string())],
             None,
             None,
             None,
             None,
         );
-        assert_eq!(lines.len(), 11, "{lines:?}");
+        assert_eq!(lines.len(), 12, "{lines:?}");
         assert!(
             lines
                 .iter()
@@ -10336,6 +10452,12 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 .any(|l| l.contains("1 service(s) above 512 MB/s disk — leaky.service 640.0MB/s")),
             "{lines:?}"
         );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("1 new listener(s) — tcp:8443 — python3 (pid 6666)")),
+            "{lines:?}"
+        );
         // under every line → nothing to report
         let quiet = crate::platform::SystemStats::default();
         assert!(
@@ -10347,6 +10469,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 0,
                 0,
                 0,
+                &[],
                 &[],
                 &[],
                 &[],
@@ -10492,6 +10615,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let sample = FleetSample {
             failed_units: vec!["ipmi.service".into()],
             service_mems: vec![("leaky.service".into(), 768 * 1024 * 1024)],
+            listeners: Vec::new(),
             deleted_reclaimable_mb: 0,
             deleted_files: Vec::new(),
             stats: crate::platform::SystemStats {
@@ -10550,6 +10674,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 nics: Vec::new(),
                 failed_units: Vec::new(),
                 service_mems: Vec::new(),
+                listeners: Vec::new(),
                 deleted_reclaimable_mb: 0,
                 deleted_files: Vec::new(),
                 net: None,
@@ -10726,6 +10851,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             "schema_version": SCHEMA_VERSION,
             "system": crate::serve::system_snapshot(&stats, &nics, &mounts, 42, 3, &["ipmi.service".to_string(), "lightdm.service".to_string()],
                 &[("leaky.service".to_string(), 768 * 1024 * 1024)],
+                &[("tcp".to_string(), 8443u16, "nginx (pid 7)".to_string())],
                 &[crate::platform::DeletedFile {
                     pid: 900,
                     name: "rsyslogd".into(),
@@ -10739,6 +10865,11 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert_eq!(
             sample.service_mems,
             vec![("leaky.service".to_string(), 768 * 1024 * 1024)]
+        );
+        // the listener set round-trips for the edge sentinel
+        assert_eq!(
+            sample.listeners,
+            vec![("tcp".to_string(), 8443u16, "nginx (pid 7)".to_string())]
         );
         let s = &sample.stats;
         assert_eq!(s.load1, Some(7.25));
@@ -10810,6 +10941,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: Vec::new(),
             service_mems: Vec::new(),
+            listeners: Vec::new(),
             deleted_reclaimable_mb: 0,
             deleted_files: Vec::new(),
             net: None,
@@ -10840,6 +10972,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                         nics: Vec::new(),
                         failed_units: Vec::new(),
                         service_mems: Vec::new(),
+                        listeners: Vec::new(),
                         deleted_reclaimable_mb: 0,
                         deleted_files: Vec::new(),
                         net: None,
@@ -10877,6 +11010,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: Vec::new(),
             service_mems: Vec::new(),
+            listeners: Vec::new(),
             deleted_reclaimable_mb: 0,
             deleted_files: Vec::new(),
             net: None,
@@ -10936,6 +11070,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                         nics: Vec::new(),
                         failed_units: Vec::new(),
                         service_mems: Vec::new(),
+                        listeners: Vec::new(),
                         deleted_reclaimable_mb: 0,
                         deleted_files: Vec::new(),
                         net: None,
@@ -11005,6 +11140,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: Vec::new(),
             service_mems: Vec::new(),
+            listeners: Vec::new(),
             deleted_reclaimable_mb: 6 * 1024,
             deleted_files: vec![crate::platform::DeletedFile {
                 pid: 900,
@@ -11055,6 +11191,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: vec!["ipmi.service".into(), "lightdm.service".into()],
             service_mems: Vec::new(),
+            listeners: Vec::new(),
             deleted_reclaimable_mb: 6 * 1024,
             deleted_files: vec![crate::platform::DeletedFile {
                 pid: 900,
@@ -11107,6 +11244,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: Vec::new(),
             service_mems: Vec::new(),
+            listeners: Vec::new(),
             deleted_reclaimable_mb: 0,
             deleted_files: Vec::new(),
             net: None,

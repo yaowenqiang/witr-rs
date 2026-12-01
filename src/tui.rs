@@ -458,6 +458,8 @@ struct TuiApp {
     service_io_rates: Vec<(String, f64, f64)>,
     /// --alert-service-io: service cgroup disk throughput threshold (MB/s)
     alert_service_io: Option<f64>,
+    /// --alert-listen-change: the listening-change security sentinel
+    alert_listen_change: bool,
     /// --alert-net: machine-wide rx+tx throughput threshold (MB/s)
     alert_net: Option<u64>,
     /// --alert-psi: PSI "full" stall percent threshold (Linux only)
@@ -739,6 +741,7 @@ pub struct Seed {
     /// --alert-service-cpu: service cgroup cpu percent threshold
     pub alert_service_cpu: Option<f64>,
     pub alert_service_io: Option<f64>,
+    pub alert_listen_change: bool,
     /// --alert-net: machine-wide rx+tx throughput threshold (MB/s)
     pub alert_net: Option<u64>,
     /// --alert-psi: PSI "full" stall percent threshold (Linux only)
@@ -831,6 +834,7 @@ impl Clone for Seed {
             alert_service_mem: self.alert_service_mem,
             alert_service_cpu: self.alert_service_cpu,
             alert_service_io: self.alert_service_io,
+            alert_listen_change: self.alert_listen_change,
             alert_net: self.alert_net,
             alert_psi: self.alert_psi,
             alert_mem_avail_mb: self.alert_mem_avail_mb,
@@ -941,6 +945,7 @@ impl Seed {
         self.alert_service_mem = cli.alert_service_mem;
         self.alert_service_cpu = cli.alert_service_cpu;
         self.alert_service_io = cli.alert_service_io;
+        self.alert_listen_change = cli.alert_listen_change;
         self.alert_container_cpu = cli.alert_container_cpu;
         self.alert_container_mem_pct = cli.alert_container_mem_pct;
         self.alert_net = cli.alert_net;
@@ -1105,6 +1110,7 @@ impl TuiApp {
             alert_service_mem: seed.alert_service_mem,
             alert_service_cpu: seed.alert_service_cpu,
             alert_service_io: seed.alert_service_io,
+            alert_listen_change: seed.alert_listen_change,
             alert_net: seed.alert_net,
             alert_psi: seed.alert_psi,
             alert_mem_avail_mb: seed.alert_mem_avail_mb,
@@ -1421,6 +1427,7 @@ impl TuiApp {
         self.alert_service_mem = seed.alert_service_mem;
         self.alert_service_cpu = seed.alert_service_cpu;
         self.alert_service_io = seed.alert_service_io;
+        self.alert_listen_change = seed.alert_listen_change;
         self.alert_container_cpu = seed.alert_container_cpu;
         self.alert_container_mem_pct = seed.alert_container_mem_pct;
         self.alert_net = seed.alert_net;
@@ -1616,6 +1623,7 @@ impl TuiApp {
                     || self.alert_service_mem.is_some()
                     || self.alert_service_cpu.is_some()
                     || self.alert_service_io.is_some()
+                    || self.alert_listen_change
                     || self.alert_net.is_some()
                     || self.alert_psi.is_some()
                     || self.alert_mem_avail_mb.is_some()
@@ -1696,6 +1704,16 @@ impl TuiApp {
                     } else {
                         Vec::new()
                     };
+                    let listeners = if self.alert_listen_change {
+                        let socks = self.platform.list_all_sockets().unwrap_or_default();
+                        let mut ls = crate::snapshot::to_listeners(&socks, &self.procs);
+                        ls.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.proto.cmp(&b.proto)));
+                        ls.into_iter()
+                            .map(|l| (l.proto.clone(), l.port, crate::render::listener_owner(&l)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let limits = crate::history::SysAlertLimits {
                         load: self.alert_load,
                         mem_pct: self.alert_mem_pct,
@@ -1761,6 +1779,7 @@ impl TuiApp {
                             .iter()
                             .map(|(u, r, w)| (u.clone(), (r + w) / 1_048_576.0))
                             .collect(),
+                        listeners,
                         repeat: self.alert_repeat,
                     };
                     let mut sys_picks = crate::history::system_alert_picks(
@@ -11325,6 +11344,7 @@ mod tests {
                 alert_service_mem: None,
                 alert_service_cpu: None,
                 alert_service_io: None,
+                alert_listen_change: false,
                 alert_repeat: None,
                 alert_load: None,
                 alert_mem_pct: None,

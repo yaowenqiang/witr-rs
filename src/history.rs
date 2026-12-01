@@ -587,6 +587,10 @@ pub struct SysAlertState {
     pub service_io_streak: u32,
     pub service_io_firing: bool,
     pub service_io_fired_secs: u32,
+    /// The listener set the --alert-listen-change sentinel has already
+    /// seen — the edge detector's memory (a port fires once, when it
+    /// appears; it stays in the set afterwards).
+    pub listen_seen: Option<std::collections::HashSet<(String, u16)>>,
 }
 
 /// The armed machine-wide alert thresholds plus the inputs they compare
@@ -729,6 +733,11 @@ pub struct SysAlertLimits {
     /// io.stat diff; the first tick disarms like the cpu twin.
     pub service_io_limit: Option<f64>,
     pub service_ios: Vec<(String, f64)>,
+    /// --alert-listen-change: this tick's LISTEN set, (proto, port,
+    /// owners) — the edge judge diffs it against the state's memory.
+    /// The first tick only seeds the set (an honest baseline: nothing
+    /// fires on the sweep that built it).
+    pub listeners: Vec<(String, u16, String)>,
     pub repeat: Option<u64>,
 }
 
@@ -1780,6 +1789,7 @@ pub fn system_alert_picks(
         service_cpus,
         service_io_limit,
         service_ios,
+        listeners,
         repeat: repeat_secs,
     } = limits;
     let load_limit = *load_limit;
@@ -1818,6 +1828,7 @@ pub fn system_alert_picks(
     let service_cpus = service_cpus.as_slice();
     let service_io_limit = *service_io_limit;
     let service_ios = service_ios.as_slice();
+    let listeners = listeners.as_slice();
     let repeat_secs = *repeat_secs;
     let mut out = Vec::new();
     if let Some(limit) = load_limit {
@@ -2646,6 +2657,47 @@ pub fn system_alert_picks(
                 true,
             ));
         }
+    }
+    // the first tick only seeds the baseline — an honest sweep fires on
+    // ports that appear AFTER the watch started, never on the ones it
+    // was born with
+    let first_tick = state.listen_seen.is_none();
+    if !listeners.is_empty() || state.listen_seen.is_some() {
+        // (proto, port) → owners, for the detail line
+        let cur: std::collections::HashSet<(String, u16)> =
+            listeners.iter().map(|(p, port, _)| (p.clone(), *port)).collect();
+        let seen = state.listen_seen.get_or_insert_with(std::collections::HashSet::new);
+        let mut fresh: Vec<&(String, u16, String)> = listeners
+            .iter()
+            .filter(|(p, port, _)| !seen.contains(&(p.clone(), *port)))
+            .collect();
+        if !fresh.is_empty() && !first_tick {
+            // owner lookups run before the memory absorbs the set
+            fresh.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let named: Vec<String> = fresh
+                .iter()
+                .take(3)
+                .map(|(p, port, who)| {
+                    let owner = if who.is_empty() {
+                        "unclaimed".to_string()
+                    } else {
+                        who.clone()
+                    };
+                    format!("{}:{port} — {owner}", p.to_lowercase())
+                })
+                .collect();
+            out.push((
+                "system".to_string(),
+                format!(
+                    "{} new listener(s) — {}{}",
+                    fresh.len(),
+                    named.join(", "),
+                    if fresh.len() > named.len() { "…" } else { "" }
+                ),
+                false,
+            ));
+        }
+        seen.extend(cur);
     }
     out
 }
@@ -3946,6 +3998,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4031,6 +4084,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4105,6 +4159,108 @@ mod tests {
     }
 
     #[test]
+    fn listen_change_fires_on_the_edge_once_per_port() {
+        let quiet = crate::platform::SystemStats::default();
+        let limits = |listeners: Vec<(String, u16, String)>| SysAlertLimits {
+            load: None,
+            mem_pct: None,
+            count: None,
+            proc_count: 0,
+            mounts: Vec::new(),
+            disk_pct: None,
+            net_limit: None,
+            net_rate: None,
+            psi_limit: None,
+            mem_avail_floor: None,
+            swap_pct_limit: None,
+            retrans_limit: None,
+            retrans_rate: None,
+            drop_limit: None,
+            drop_rate: None,
+            oom_limit: None,
+            oom_kills: None,
+            disk_eta_hours: None,
+            mem_eta_hours: None,
+            inodes_limit: None,
+            gpu_mem_pct_limit: None,
+            gpus: Vec::new(),
+            deleted_gb_limit: None,
+            deleted_files: Vec::new(),
+            deleted_total_mb: 0,
+            disk_busy_limit: None,
+            temp_limit: None,
+            zombie_limit: None,
+            zombie_count: 0,
+            dstate_limit: None,
+            dstate_count: 0,
+            failed_limit: None,
+            failed_units: Vec::new(),
+            service_mem_limit: None,
+            service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
+            service_io_limit: None,
+            service_ios: Vec::new(),
+            listeners,
+            repeat: None,
+        };
+        let mut state = SysAlertState::default();
+        // the first tick only seeds the baseline — nothing fires on the
+        // sweep that built it
+        let picks = system_alert_picks(
+            &quiet,
+            &mut state,
+            &limits(vec![("tcp".into(), 22, "sshd (pid 1)".into())]),
+            3,
+        );
+        assert!(picks.is_empty(), "{picks:?}");
+        // the same set next tick: silent (the port is in the seen set)
+        let picks = system_alert_picks(
+            &quiet,
+            &mut state,
+            &limits(vec![("tcp".into(), 22, "sshd (pid 1)".into())]),
+            3,
+        );
+        assert!(picks.is_empty(), "{picks:?}");
+        // a new port fires immediately — edge-triggered, no arming window
+        let picks = system_alert_picks(
+            &quiet,
+            &mut state,
+            &limits(vec![
+                ("tcp".into(), 22, "sshd (pid 1)".into()),
+                ("tcp".into(), 8443, "python3 (pid 6666)".into()),
+            ]),
+            3,
+        );
+        assert_eq!(picks.len(), 1, "{picks:?}");
+        assert!(picks[0].1.contains("1 new listener(s)"), "{picks:?}");
+        assert!(picks[0].1.contains("tcp:8443 — python3 (pid 6666)"), "{picks:?}");
+        // it stays quiet afterwards (latched by the seen set)...
+        let picks = system_alert_picks(
+            &quiet,
+            &mut state,
+            &limits(vec![
+                ("tcp".into(), 22, "sshd (pid 1)".into()),
+                ("tcp".into(), 8443, "python3 (pid 6666)".into()),
+            ]),
+            3,
+        );
+        assert!(picks.is_empty(), "{picks:?}");
+        // ...and a different new port fires again
+        let picks = system_alert_picks(
+            &quiet,
+            &mut state,
+            &limits(vec![
+                ("tcp".into(), 22, "sshd (pid 1)".into()),
+                ("tcp6".into(), 9050, "unclaimed".into()),
+            ]),
+            3,
+        );
+        assert_eq!(picks.len(), 1, "{picks:?}");
+        assert!(picks[0].1.contains("tcp6:9050 — unclaimed"), "{picks:?}");
+    }
+
+    #[test]
     fn service_io_diffs_counters_into_rates_and_the_sentinel_fires() {
         // the diff: postgres pushed 500 MB over 10s → 50 MB/s
         let cur = [
@@ -4175,6 +4331,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: Some(500.0),
             service_ios: ios,
+            listeners: Vec::new(),
             repeat: None,
         };
         let mut state = SysAlertState::default();
@@ -4262,6 +4419,7 @@ mod tests {
             service_cpus: pcts,
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
         };
         let mut state = SysAlertState::default();
@@ -4332,6 +4490,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
         };
         let quiet = crate::platform::SystemStats::default();
@@ -4427,6 +4586,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4634,6 +4794,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4706,6 +4867,7 @@ mod tests {
                 service_cpus: Vec::new(),
                 service_io_limit: None,
                 service_ios: Vec::new(),
+                listeners: Vec::new(),
                 repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4789,6 +4951,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -4866,6 +5029,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5004,6 +5168,7 @@ mod tests {
                 service_cpus: Vec::new(),
                 service_io_limit: None,
                 service_ios: Vec::new(),
+                listeners: Vec::new(),
                 repeat: None,
                 disk_busy_limit: None,
                 temp_limit: None,
@@ -5108,6 +5273,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5219,6 +5385,7 @@ mod tests {
                 service_cpus: Vec::new(),
                 service_io_limit: None,
                 service_ios: Vec::new(),
+                listeners: Vec::new(),
                 repeat: None,
                 disk_busy_limit: None,
                 temp_limit: None,
@@ -5331,6 +5498,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5474,6 +5642,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5609,6 +5778,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5698,6 +5868,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: busy_limit,
             temp_limit: None,
@@ -5786,6 +5957,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit,
@@ -5859,6 +6031,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -5939,6 +6112,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -6026,6 +6200,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,
@@ -6239,6 +6414,7 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
             temp_limit: None,

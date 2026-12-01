@@ -420,6 +420,9 @@ pub(crate) fn system_snapshot(
     // sweep; the fleet --alert-service-mem sentinel and the cockpit's
     // services line read it here
     service_mems: &[(String, u64)],
+    // this tick's LISTEN set — the fleet --alert-listen-change sentinel
+    // diffs it per host on the watcher side
+    listeners: &[(String, u16, String)],
     deleted_files: &[crate::platform::DeletedFile],
 ) -> serde_json::Value {
     let pct = |u: Option<u64>, t: Option<u64>| match (u, t) {
@@ -475,6 +478,12 @@ pub(crate) fn system_snapshot(
         "service_mems": service_mems
             .iter()
             .map(|(unit, mem)| serde_json::json!({"unit": unit, "mem_bytes": mem}))
+            .collect::<Vec<_>>(),
+        "listeners": listeners
+            .iter()
+            .map(|(proto, port, who)| {
+                serde_json::json!({"proto": proto, "port": port, "who": who})
+            })
             .collect::<Vec<_>>(),
         // whole-GPU readings ride inside stats — the fleet --alert-gpu-
         // mem-pct sentinel and the cockpit's gpu row read them here
@@ -1498,6 +1507,18 @@ pub fn run(addr: &str, fds_enabled: bool, token: Option<&str>) -> std::io::Resul
                             .filter_map(|s| s.mem_current.map(|m| (s.name.clone(), m)))
                             .collect();
                     service_mems.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+                    // the LISTEN set rides along — the fleet listen-change
+                    // sentinel's raw input (one socket sweep per refresh)
+                    let mut listeners: Vec<(String, u16, String)> =
+                        crate::snapshot::to_listeners(
+                            &platform.list_all_sockets().unwrap_or_default(),
+                            &procs,
+                        )
+                        .into_iter()
+                        .map(|l| (l.proto.clone(), l.port, crate::render::listener_owner(&l)))
+                        .collect();
+                    listeners
+                        .sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
                     let deleted = platform.deleted_files();
                     let system = stats.map(|s| {
                         system_snapshot(
@@ -1508,6 +1529,7 @@ pub fn run(addr: &str, fds_enabled: bool, token: Option<&str>) -> std::io::Resul
                             zombies,
                             &failed,
                             &service_mems,
+                            &listeners,
                             &deleted,
                         )
                     });

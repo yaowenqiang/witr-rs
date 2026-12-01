@@ -1140,6 +1140,15 @@ pub struct Cli {
     pub alert_service_io: Option<f64>,
 
     #[arg(
+        long = "alert-listen-change",
+        help = t(
+            "监听变化哨兵（安全）：任一 (协议, 端口) 出现本会话未见过的 LISTEN 即立刻告警（边缘触发，不等 5 拍），详情点名端口与属主——\"没开过的端口开了\"是矿机、后门、误启动服务的第一信号；--snap --diff 的实时孪生。首拍只建基线。TUI、--watch 和 --check；舰队形态走快照里的监听集（逐主机判）",
+            "The listening-change sentinel (security): the moment a (proto, port) pair starts LISTENing that this session hasn't seen, alert — edge-triggered, no 5-sample wait, the detail naming the port and its owners. \"A port that was never open just opened\" is the first signal of a miner, a backdoor or a service that shouldn't be running — the live twin of --snap --diff. The first tick only builds the baseline. TUI, --watch and --check; the fleet form judges per host from the snapshot's listener set"
+        )
+    )]
+    pub alert_listen_change: bool,
+
+    #[arg(
         long = "alert-net",
         value_name = "MB/S",
         help = t(
