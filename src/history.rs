@@ -3796,6 +3796,89 @@ impl History {
 /// Read a `--events-log` JSONL file back into a newest-first event ring
 /// (the file is append-ordered, so replay reverses it). Unparseable lines
 /// are skipped; a missing file surfaces as an error.
+/// Classify an event into which sentinel (or edge family) produced it.
+/// Machine sentinels all log under the name "system" — the identity
+/// lives in the detail's opening words; per-process alerts carry the
+/// process's name, so their family comes from the metric word. Pure and
+/// table-driven so the digest rows stay stable as sentinels multiply.
+pub fn sentinel_signature(name: &str, detail: &str) -> &'static str {
+    if name != "system" && name != "container" && name != "pod" && !name.is_empty() {
+        // per-process threshold alerts: the family is the metric
+        let d = detail.to_lowercase();
+        return if d.starts_with("cpu") {
+            "process cpu"
+        } else if d.starts_with("rss") || d.starts_with("mem") {
+            "process memory"
+        } else if d.starts_with("fd") || d.starts_with("open file") {
+            "process fds"
+        } else if d.starts_with("io") || d.starts_with("disk") {
+            "process io"
+        } else if d.starts_with("net") || d.starts_with("conn") {
+            "process network"
+        } else if d.starts_with("thread") {
+            "process threads"
+        } else if d.contains("deviation") {
+            "process self-baseline"
+        } else {
+            "process"
+        };
+    }
+    let d = detail.to_lowercase();
+    let m = |p: &str| d.starts_with(p);
+    let has = |p: &str| d.contains(p);
+    if m("load") {
+        "load"
+    } else if m("ram") || has("mem_pct") {
+        "machine memory"
+    } else if m("inodes") {
+        "inodes"
+    } else if m("disk io") {
+        "disk busy"
+    } else if m("disk") {
+        "disk space"
+    } else if m("net ") {
+        "machine net"
+    } else if m("psi") {
+        "psi"
+    } else if m("zombie") || m("defunct") {
+        "zombies"
+    } else if has("uninterruptible") {
+        "dstates"
+    } else if has("units failed") {
+        "failed units"
+    } else if has("service(s) above") && has("mb/s disk") {
+        "service disk"
+    } else if has("service(s) above") && has("% cpu") {
+        "service cpu"
+    } else if has("service(s) above") {
+        "service memory"
+    } else if has("new listener") {
+        "new listener"
+    } else if has("oom") {
+        "oom"
+    } else if m("gpu") {
+        "gpu"
+    } else if m("temperature") {
+        "temperature"
+    } else if has("deleted") {
+        "deleted holds"
+    } else if has("retrans") {
+        "retransmits"
+    } else if has("drop") {
+        "nic drops"
+    } else if has("throttl") {
+        "container throttle"
+    } else if has("exit") || has("oomkilled") || has("crash loop") {
+        "container edge"
+    } else if has("waiting") || has("pending") || has("restart count") {
+        "pod edge"
+    } else if has("deviation") {
+        "self-baseline"
+    } else {
+        "other"
+    }
+}
+
 pub fn load_events_log(path: &str) -> std::io::Result<Vec<TuiEvent>> {
     let text = std::fs::read_to_string(path)?;
     let mut events: Vec<TuiEvent> = text
@@ -4156,6 +4239,59 @@ mod tests {
                 system_alert_picks(&noswap, &mut state, &limits(None, Some(80)), 3).is_empty()
             );
         }
+    }
+
+    #[test]
+    fn sentinel_signature_classifies_the_real_detail_vocabulary() {
+        // machine sentinels all log as "system"; the detail opens with
+        // the identity
+        let sys = |d: &str| sentinel_signature("system", d);
+        assert_eq!(sys("load average 5.20 above 4"), "load");
+        assert_eq!(sys("RAM 91% above 80%"), "machine memory");
+        assert_eq!(sys("inodes /data 90% above 85% used"), "inodes");
+        assert_eq!(sys("disk IO vda 87% above 80% busy"), "disk busy");
+        assert_eq!(sys("disk / 91% above 90%"), "disk space");
+        assert_eq!(sys("net 12.5 MB/s above 10 MB/s"), "machine net");
+        assert_eq!(sys("zombies 7 defunct (zombie) processes above 5"), "zombies");
+        assert_eq!(
+            sys("dstates 4 processes stuck in uninterruptible IO wait above 3"),
+            "dstates"
+        );
+        assert_eq!(
+            sys("failed 3 systemd units failed above 1 — ipmi.service"),
+            "failed units"
+        );
+        assert_eq!(
+            sys("service memory: 1 service(s) above 512 MB for 15s — pg 768M"),
+            "service memory"
+        );
+        assert_eq!(
+            sys("service cpu: 1 service(s) above 80% cpu — hog 95%"),
+            "service cpu"
+        );
+        assert_eq!(
+            sys("service disk: 1 service(s) above 500 MB/s disk — pg 640.0MB/s"),
+            "service disk"
+        );
+        assert_eq!(
+            sys("1 new listener(s) — tcp:8443 — python3 (pid 6666)"),
+            "new listener"
+        );
+        assert_eq!(sys("temperature 85°C at acpitz above 80°C"), "temperature");
+        assert_eq!(sys("GPU memory gpu 0 (NVIDIA A100) 95% above 75%"), "gpu");
+        // per-process alerts carry the process's name; the family comes
+        // from the metric word
+        assert_eq!(sentinel_signature("claude", "CPU 96.0 above 90"), "process cpu");
+        assert_eq!(
+            sentinel_signature("claude", "RSS 512 MB above 256 MB"),
+            "process memory"
+        );
+        assert_eq!(
+            sentinel_signature("claude", "fds 4096 above 2048"),
+            "process fds"
+        );
+        // unknown vocabulary lands in the catch-all, never misfiled
+        assert_eq!(sys("something entirely new"), "other");
     }
 
     #[test]

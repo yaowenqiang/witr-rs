@@ -1576,6 +1576,107 @@ pub fn render_compare_markdown(rows: &[crate::DiffRow]) -> String {
     out
 }
 
+/// The `--events-digest` board: which sentinel is screaming, which is
+/// asleep — fires, recovery rate, MTTR, last seen.
+pub fn render_events_digest(rows: &[crate::DigestRow], p: &Painter) -> String {
+    if rows.is_empty() {
+        return "no alert events in this log — either a quiet watch or no watch at all\n".to_string();
+    }
+    let fleet = rows.iter().any(|r| !r.host.is_empty());
+    let sig_w = rows
+        .iter()
+        .map(|r| r.signature.len())
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 28);
+    let host_w = if fleet {
+        rows.iter().map(|r| r.host.len()).max().unwrap_or(4).clamp(4, 24)
+    } else {
+        0
+    };
+    let mut out = String::new();
+    let mut head = String::new();
+    if fleet {
+        head.push_str(&format!("{:<host_w$}  ", "HOST"));
+    }
+    head.push_str(&format!(
+        "{:<sig_w$}  {:>5}  {:>8}  {:>7}  {:>9}  {}",
+        "SENTINEL", "Fires", "Recovers", "Open", "MTTR", "LAST FIRE"
+    ));
+    let _ = writeln!(out, "{head}");
+    for r in rows {
+        let mut line = String::new();
+        if fleet {
+            line.push_str(&format!("{:<host_w$}  ", r.host));
+        }
+        let mttr = r
+            .mttr_secs
+            .map(|s| crate::util::fmt_age(s as i64))
+            .unwrap_or_else(|| "-".into());
+        let last = r
+            .last_fired_at
+            .map(fmt_time)
+            .unwrap_or_else(|| "-".into());
+        line.push_str(&format!(
+            "{:<sig_w$}  {:>5}  {:>8}  {:>7}  {:>9}  {}",
+            p.bold(&r.signature),
+            r.fires,
+            r.recovers,
+            r.open,
+            mttr,
+            last,
+        ));
+        let _ = writeln!(out, "{line}");
+    }
+    out
+}
+
+/// `--events-digest --csv`: raw tallies.
+pub fn render_events_digest_csv(rows: &[crate::DigestRow]) -> String {
+    let mut out = String::from("host,signature,fires,recovers,open,mttr_secs,last_fired_at\n");
+    for r in rows {
+        let f = |v: Option<f64>| v.map(|x| format!("{x:.0}")).unwrap_or_default();
+        let a = |v: Option<i64>| v.map(|x| x.to_string()).unwrap_or_default();
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            csv_field(&r.host),
+            csv_field(&r.signature),
+            r.fires,
+            r.recovers,
+            r.open,
+            f(r.mttr_secs),
+            a(r.last_fired_at),
+        ));
+    }
+    out
+}
+
+/// `--events-digest --markdown`.
+pub fn render_events_digest_markdown(rows: &[crate::DigestRow]) -> String {
+    let fleet = rows.iter().any(|r| !r.host.is_empty());
+    let mut out = String::from(if fleet {
+        "| HOST | SENTINEL | FIRES | RECOVERS | OPEN | MTTR |\n|---|---|---|---|---|---|\n"
+    } else {
+        "| SENTINEL | FIRES | RECOVERS | OPEN | MTTR |\n|---|---|---|---|---|\n"
+    });
+    for r in rows {
+        let mttr = r
+            .mttr_secs
+            .map(|s| crate::util::fmt_age(s as i64))
+            .unwrap_or_else(|| "-".into());
+        if fleet {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} |",
+                r.host, r.signature, r.fires, r.recovers, r.open, mttr
+            );
+        } else {
+            let _ = writeln!(out, "| {} | {} | {} | {} | {} |", r.signature, r.fires, r.recovers, r.open, mttr);
+        }
+    }
+    out
+}
+
 /// `--agg --check --csv`: one row per episode, raw stamps.
 pub fn render_replay_check_csv(episodes: &[crate::ReplayEpisode]) -> String {
     let mut out = String::from("sentinel,start,fire,end,ticks,peak\n");

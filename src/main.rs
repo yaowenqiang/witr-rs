@@ -4341,6 +4341,111 @@ pub(crate) fn diff_users(
     join_diff(fold(base), fold(other), metric, count)
 }
 
+/// One `--events-digest` row: a sentinel's tally over the window.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct DigestRow {
+    /// The classified sentinel signature ("load", "service cpu", …).
+    pub(crate) signature: String,
+    /// The host the events came from (fleet events carry one; local
+    /// events leave it empty).
+    pub(crate) host: String,
+    pub(crate) fires: usize,
+    pub(crate) recovers: usize,
+    /// Mean seconds from a fire to its paired recovery — unmatched
+    /// fires don't count (they're still open, see `open`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mttr_secs: Option<f64>,
+    /// Fires with no recovery yet.
+    pub(crate) open: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_fired_at: Option<i64>,
+    /// The most recent fire's detail — the face of the tally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_detail: Option<String>,
+}
+
+/// Fold an events-log's text into per-sentinel tallies, ranked by fire
+/// count. `since` (unix secs) limits the window; 0 keeps everything.
+/// Fleet events carry a `host` field and group per (host, signature).
+pub(crate) fn events_digest(text: &str, since: i64) -> Vec<DigestRow> {
+    #[derive(Default)]
+    struct Acc {
+        fires: usize,
+        recovers: usize,
+        mttrs: Vec<f64>,
+        last_at: Option<i64>,
+        last_detail: Option<String>,
+    }
+    let mut groups: std::collections::BTreeMap<(String, String), Acc> =
+        std::collections::BTreeMap::new();
+    // (key) → pending fire stamps, matched FIFO by recoveries
+    let mut pending: std::collections::HashMap<(String, String), Vec<i64>> =
+        std::collections::HashMap::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or_default();
+        if kind != "alert" && kind != "recovered" {
+            continue;
+        }
+        let at = v.get("at_unix").and_then(|a| a.as_i64()).unwrap_or(0);
+        if since > 0 && at < since {
+            continue;
+        }
+        let name = v.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+        let detail = v.get("detail").and_then(|d| d.as_str()).unwrap_or_default();
+        let host = v
+            .get("host")
+            .and_then(|h| h.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let signature = history::sentinel_signature(name, detail).to_string();
+        let key = (host, signature);
+        let acc = groups.entry(key.clone()).or_default();
+        if kind == "alert" {
+            acc.fires += 1;
+            acc.last_at = Some(at.max(acc.last_at.unwrap_or(0)));
+            acc.last_detail =
+                Some(v.get("detail").and_then(|d| d.as_str()).unwrap_or_default().to_string());
+            pending.entry(key).or_default().push(at);
+        } else {
+            acc.recovers += 1;
+            if let Some(stamps) = pending.get_mut(&key) {
+                if !stamps.is_empty() {
+                    let start = stamps.remove(0);
+                    acc.mttrs.push((at - start).max(0) as f64);
+                }
+            }
+        }
+    }
+    let mut out: Vec<DigestRow> = groups
+        .into_iter()
+        .map(|((host, signature), acc)| {
+            let mttr = (!acc.mttrs.is_empty()).then(|| {
+                acc.mttrs.iter().sum::<f64>() / acc.mttrs.len() as f64
+            });
+            DigestRow {
+                signature,
+                host,
+                fires: acc.fires,
+                recovers: acc.recovers,
+                mttr_secs: mttr,
+                // fires without a paired recovery are still open
+                open: acc.fires.saturating_sub(acc.recovers),
+                last_fired_at: acc.last_at,
+                last_detail: acc.last_detail,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.fires
+            .cmp(&a.fires)
+            .then_with(|| a.signature.cmp(&b.signature))
+    });
+    out
+}
+
 pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
     let mut out = Vec::new();
     let mut lines = text.lines().peekable();
@@ -5932,6 +6037,52 @@ fn main() {
     // --replay: load a recorded --events-log JSONL — either to digest it
     // (`--since`, works piped) or to open the TUI on the Events tab (live
     // sampling continues on top of the imported history)
+    // --events-digest FILE: the sentinel health check — tally the alerts
+    // in an events log, ranked by fire count. A no-target standalone.
+    if let Some(path) = &cli.events_digest {
+        if !specs.is_empty() || cli.interactive {
+            eprintln!("--events-digest reads an events log; drop the targets or -i");
+            std::process::exit(4);
+        }
+        if cli.watch.is_some() {
+            eprintln!("--events-digest is one-shot; drop --watch");
+            std::process::exit(4);
+        }
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("--events-digest {path}: {e}");
+                std::process::exit(5);
+            }
+        };
+        let since = since_secs
+            .map(|s| util::now_unix() - s as i64)
+            .unwrap_or(0);
+        let rows_all = events_digest(&text, since);
+        let rows: Vec<_> = rows_all
+            .iter()
+            .take(cli.count.unwrap_or(15).max(1))
+            .cloned()
+            .collect();
+        let painter = render::Painter::new(!no_color && std::io::stdout().is_terminal());
+        if cli.json {
+            let doc = serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "generated_at": util::now_unix(),
+                "source": path,
+                "rows": rows,
+            });
+            write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+        } else if cli.csv {
+            write_out(&render::render_events_digest_csv(&rows));
+        } else if cli.markdown {
+            write_out(&render::render_events_digest_markdown(&rows));
+        } else {
+            write_out(&render::render_events_digest(&rows, &painter));
+        }
+        std::process::exit(0);
+    }
+
     let replayed = match &cli.replay {
         Some(path) => match history::load_events_log(path) {
             Ok(events) if !events.is_empty() => events,
@@ -5961,7 +6112,11 @@ fn main() {
         eprintln!("--replay opens the TUI; it needs a terminal (or add --since for a piped digest)");
         std::process::exit(4);
     }
-    if since_secs.is_some() && cli.replay.is_none() && !cli.interactive {
+    if since_secs.is_some()
+        && cli.replay.is_none()
+        && cli.events_digest.is_none()
+        && !cli.interactive
+    {
         let on_tui_terminal =
             std::io::stdout().is_terminal() && std::io::stdin().is_terminal() && specs.is_empty();
         if !on_tui_terminal {
@@ -9290,6 +9445,68 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_compare_markdown(&rows);
         assert!(md.starts_with("| NAME | STATUS |"), "{md}");
         assert!(render::render_compare(&[], &p).contains("nothing to compare"));
+    }
+
+    #[test]
+    fn events_digest_tallies_fires_pairs_recoveries_and_groups_hosts() {
+        let ev = |at: i64, kind: &str, name: &str, detail: &str, host: Option<&str>| {
+            let mut v = serde_json::json!({
+                "at_unix": at, "kind": kind, "pid": 0, "name": name, "detail": detail,
+            });
+            if let Some(h) = host {
+                v["host"] = serde_json::json!(h);
+            }
+            serde_json::to_string(&v).unwrap()
+        };
+        let text = [
+            // local load: three fires, one recovery at +200s
+            ev(1000, "alert", "system", "load average 5.20 above 4", None),
+            ev(1100, "alert", "system", "load average 6.00 above 4", None),
+            ev(1200, "recovered", "system", "load average back under 4", None),
+            // started/exited edges don't count as alerts
+            ev(1250, "started", "worker", "", None),
+            ev(1300, "alert", "system", "load average 7.00 above 4", None),
+            // a fleet fire groups under its host
+            ev(1400, "alert", "system", "load average 5.00 above 4", Some("edge-1")),
+        ]
+        .join("
+");
+        let rows = events_digest(&text, 0);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        // ranked by fire count; the local load row carries the tally
+        assert_eq!((rows[0].signature.as_str(), rows[0].host.as_str()), ("load", ""));
+        assert_eq!(rows[0].fires, 3);
+        assert_eq!(rows[0].recovers, 1);
+        assert_eq!(rows[0].open, 2);
+        // FIFO pairing: first fire (1000) paired with the recovery (1200)
+        assert_eq!(rows[0].mttr_secs, Some(200.0));
+        assert_eq!(rows[0].last_fired_at, Some(1300));
+        assert!(rows[0].last_detail.as_deref().unwrap().contains("7.00"));
+        // the host row stands alone
+        assert_eq!((rows[1].signature.as_str(), rows[1].host.as_str()), ("load", "edge-1"));
+        assert_eq!(rows[1].fires, 1);
+        assert_eq!(rows[1].open, 1);
+        assert_eq!(rows[1].mttr_secs, None);
+
+        // --since cuts the window (row-level: older events drop out)
+        let rows = events_digest(&text, 1250);
+        let local = rows.iter().find(|r| r.host.is_empty()).unwrap();
+        assert_eq!(local.fires, 1, "only the t=1300 fire is in-window: {rows:?}");
+
+        // renders: the fleet board carries HOST; csv is flat
+        let rows = events_digest(&text, 0);
+        let p = render::Painter::new(false);
+        let text_out = render::render_events_digest(&rows, &p);
+        assert!(text_out.contains("SENTINEL") && text_out.contains("MTTR"), "{text_out}");
+        assert!(text_out.contains("HOST"), "{text_out}");
+        let csv = render::render_events_digest_csv(&rows);
+        assert!(csv.starts_with("host,signature,fires,recovers,open,mttr_secs,last_fired_at"), "{csv}");
+        let md = render::render_events_digest_markdown(&rows);
+        assert!(md.starts_with("| HOST | SENTINEL |"), "{md}");
+        assert!(
+            render::render_events_digest(&[], &p).contains("no alert events"),
+            "empty log renders the note"
+        );
     }
 
     #[test]

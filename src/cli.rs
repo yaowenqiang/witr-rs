@@ -1149,6 +1149,16 @@ pub struct Cli {
     pub alert_listen_change: bool,
 
     #[arg(
+        long,
+        value_name = "FILE",
+        help = t(
+            "哨兵体检：从 --events-log 的 JSONL 统计告警频率——每个哨兵响几次、平均多久恢复（fire→配对的 recovered）、最近一次何时、最后一条详情，按响的次数降序——\"哨兵装了一堆之后哪个在空转、哪个太吵该调阈值\"的元报告。机器哨兵按签名分类（load / 内存 / 服务三件套 / 新监听 / 容器边缘…），进程阈值按指标族归行。--since N 只看最近 N 秒，--count 截行，--csv / --markdown / --json 同样支持。属于无目标操作",
+            "The sentinel health check: tally the alert frequency from a --events-log JSONL — how many times each sentinel fired, its mean time to recovery (fire paired with the matching recovered), when it last fired and its last detail, ranked by fire count — the meta-report for \"which of my sentinels idles and which is too noisy to keep\". Machine sentinels classify by signature (load / memory / the service trio / new listener / container edges…), per-process thresholds group by metric family. --since N limits the window, --count caps rows, --csv / --markdown / --json work too. A no-target operation"
+        )
+    )]
+    pub events_digest: Option<String>,
+
+    #[arg(
         long = "alert-net",
         value_name = "MB/S",
         help = t(

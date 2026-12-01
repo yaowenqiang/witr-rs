@@ -207,6 +207,8 @@ Rust 实现的 [pranshuparmar/witr](https://github.com/pranshuparmar/witr)（Go�
 
 **GPU 列**（TUI，可选）：装有 NVIDIA 驱动的机器上通过 `nvidia-smi pmon` 显示每进程 SM 占用与显存（`37% 2.3G`），详情页显示完整数值；无 nvidia-smi 时该列自动隐藏，探测失败只发生一次不重复开销。同一份数据也进 **`--top gpu`** 排行榜与 **`--record`** 的 `gpu_sm` 列。
 
+**哨兵体检（`--events-digest FILE`）**：从 `--events-log` 的 JSONL 统计告警频率——每个哨兵响几次、平均多久恢复（fire→配对的 recovered）、还在开着几条（`Open` 列）、最近一次何时，按响的次数降序——"哨兵装了一堆之后哪个在空转、哪个太吵该调阈值"的元报告。机器哨兵按签名分类（load / 内存 / 服务三件套 / 新监听 / 容器边缘…，签名表随哨兵语汇一起长），进程阈值按指标族归行（`process cpu` / `process memory`…）；舰队事件带 `host` 字段，逐 (主机, 哨兵) 分组。`--since N` 只看最近 N 秒（只比工作时段、只看夜里都行），`--count` 截行，`--csv` / `--markdown` / `--json` 同样支持。无目标独立操作
+
 **监听变化哨兵（`--alert-listen-change`，安全第三条）**：任一 (协议, 端口) 出现本会话未见过的 LISTEN 即**立刻**告警——边缘触发，不等 5 拍，详情点名端口与属主：`⚠ 1 new listener(s) — tcp:8443 — python3 (pid 6666)`。\"没开过的端口开了\"是矿机、后门、误启动服务的第一信号，`--snap --diff` 的实时孪生；首拍只建基线（看门狗出生时就在监听的端口不算新）；端口进过集合就不再重复响，新端口再响一次。TUI、`--watch` 与 `--check`（隔一次扫描差分）；**舰队形态走快照**——远端 serve 把自己的 LISTEN 集塞进机器快照，`--remote --watch` 逐主机判边缘、`--check --remote` 用双抓取差分（旧版 serve 无该字段按空集播种）。进程级安全哨兵三件套齐：exe 换身 / 新远端连接 / 新监听端口
 
 **K8s Pod 归因**（可选）：装有 `kubectl` 且集群可达时，容器会标注所属 Pod（`docker: mongo-demo-2 (id 6838b8ba3c49) · pod data/mongo-0`），TUI Containers 页出现 Pod 列；一次 `kubectl get pods -A -o json` 顺路取出 Pod 的 phase / 重启总数 / 第一个非例行 waiting reason（CrashLoopBackOff、ImagePullBackOff…），供容器/Pod 告警边缘使用。无 kubectl 时零开销跳过。
