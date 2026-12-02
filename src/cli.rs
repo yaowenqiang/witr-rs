@@ -261,6 +261,10 @@ impl Cli {
         self.alert_nic_drop = self.alert_nic_drop.or(cfg.alert_nic_drop);
         self.alert_oom = self.alert_oom.or(cfg.alert_oom);
         self.alert_net_per_proc = self.alert_net_per_proc.or(cfg.alert_net_per_proc);
+        self.alert_service_mem = self.alert_service_mem.or(cfg.alert_service_mem);
+        self.alert_service_cpu = self.alert_service_cpu.or(cfg.alert_service_cpu);
+        self.alert_service_io = self.alert_service_io.or(cfg.alert_service_io);
+        self.alert_listen_change = self.alert_listen_change || cfg.alert_listen_change.unwrap_or(false);
         self.alert_deviation = self.alert_deviation.or(cfg.alert_deviation);
         self.record_max_mb = self.record_max_mb.or(cfg.record_max_mb);
         self.alert_repeat = self.alert_repeat.or(cfg.alert_repeat);
@@ -1166,6 +1170,16 @@ pub struct Cli {
         )
     )]
     pub events_digest: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = t(
+            "从显式配置文件读哨兵与运行参数（与用户全局配置同一个 flat-TOML 子集：key = value，# 注释，键名用下划线）——一份可版本控制、可逐主机调阈值的看门狗画像：alert_load = 4 / alert_service_cpu = 80 / alert_listen_change = true / alert_repeat = 300 / alert_exec = \"systemctl restart foo\" …。优先级：命令行旗标 > --config 文件 > 用户全局配置；未知键与类型错按名报错退出 4（显式文件里的拼错哨兵不该被静默跳过——全局用户配置文件保持宽松告警）。覆盖与全局配置同款语汇（含 service 三件套与 listen-change）",
+            "Read sentinel and run knobs from an explicit config file (the same flat-TOML subset as the user-global one: key = value with # comments, underscore key names) — a versionable, per-host-tunable watchdog profile: alert_load = 4 / alert_service_cpu = 80 / alert_listen_change = true / alert_repeat = 300 / alert_exec = \"systemctl restart foo\" …. Precedence: CLI flags > --config file > the user-global config; unknown keys and type errors exit 4 by name (a misspelled sentinel in an explicit file must not be silently skipped — the global user config keeps its forgiving warnings). Covers the same vocabulary as the global config, including the service trio and listen-change"
+        )
+    )]
+    pub config: Option<String>,
 
     #[arg(
         long = "alert-net",

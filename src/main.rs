@@ -5459,9 +5459,33 @@ fn main() {
     let mut cli = cli;
     // pre-apply snapshot: SIGHUP reloads re-fold a fresh file under these
     // exact flags, so an explicit --alert-cpu still beats the file's
-    let cli_base = cli.clone();
     let cfg = config::Config::load();
     cli.apply_config(&cfg);
+    // the explicit profile wins over the user-global config, loses to
+    // CLI flags — same merge rule both sides (apply_config's `.or`
+    // keeps the first-folded value, so folding the profile before the
+    // snapshot keeps it winning across SIGHUP reloads too). Unlike the
+    // global file, an explicit profile is strict: unknown keys and bad
+    // types exit 4 by name, because a typo'd sentinel here silently
+    // disarms a watch
+    if let Some(path) = &cli.config {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("--config {path}: {e}");
+                std::process::exit(5);
+            }
+        };
+        let (profile, errors) = config::Config::parse(&text);
+        if !errors.is_empty() {
+            for e in &errors {
+                eprintln!("--config {path}: {e}");
+            }
+            std::process::exit(4);
+        }
+        cli.apply_config(&profile);
+    }
+    let cli_base = cli.clone();
 
     // --completions: emit the shell script and exit (before anything else —
     // it must work everywhere, including without a process table)

@@ -58,6 +58,13 @@ pub struct Config {
     pub alert_disk_eta: Option<f64>,
     pub alert_inodes: Option<u64>,
     pub alert_gpu_mem_pct: Option<u64>,
+    /// --alert-service-mem / -cpu / -io and --alert-listen-change: the
+    /// service trio's thresholds and the listening-change edge, all
+    /// configurable like the rest of the sentinel vocabulary.
+    pub alert_service_mem: Option<u64>,
+    pub alert_service_cpu: Option<f64>,
+    pub alert_service_io: Option<f64>,
+    pub alert_listen_change: Option<bool>,
     pub alert_deleted_gb: Option<f64>,
     pub alert_exe_changed: Option<bool>,
     pub alert_new_remote: Option<bool>,
@@ -279,6 +286,7 @@ impl Config {
         let mut cfg = Config::default();
         let mut warnings = Vec::new();
         for (n, raw) in text.lines().enumerate() {
+            let n = n + 1;
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
                 continue;
@@ -398,6 +406,19 @@ fn set_alert(key: &str, value: &str, cfg: &mut Config) -> Result<(), String> {
         "alert_leak" => num(&mut cfg.alert_leak),
         "alert_fd_leak" => num(&mut cfg.alert_fd_leak),
         "alert_thr_leak" => num(&mut cfg.alert_thr_leak),
+        "alert_service_mem" => int(&mut cfg.alert_service_mem),
+        "alert_service_cpu" => value
+            .parse::<f64>()
+            .map(|v| cfg.alert_service_cpu = Some(v))
+            .map_err(|_| format!("{key} {value:?} is not a number")),
+        "alert_service_io" => value
+            .parse::<f64>()
+            .map(|v| cfg.alert_service_io = Some(v))
+            .map_err(|_| format!("{key} {value:?} is not a number")),
+        "alert_listen_change" => value
+            .parse::<bool>()
+            .map(|v| cfg.alert_listen_change = Some(v))
+            .map_err(|_| format!("{key} {value:?} is not true/false")),
         "alert_mem_eta" => num(&mut cfg.alert_mem_eta),
         "alert_disk_busy" => num(&mut cfg.alert_disk_busy),
         "alert_temp" => num(&mut cfg.alert_temp),
@@ -468,6 +489,54 @@ fn parse_string_array(value: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_service_trio_and_listen_change_parse_and_fold() {
+        let text = "# edge-1 watchdog profile
+alert_load = 4
+alert_service_cpu = 80
+alert_service_mem = 512
+alert_service_io = 200.5
+alert_listen_change = true
+";
+        let (cfg, warnings) = Config::parse(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.alert_load, Some(4.0));
+        assert_eq!(cfg.alert_service_cpu, Some(80.0));
+        assert_eq!(cfg.alert_service_mem, Some(512));
+        assert_eq!(cfg.alert_service_io, Some(200.5));
+        assert_eq!(cfg.alert_listen_change, Some(true));
+
+        // a typo'd sentinel is reported, not swallowed — the explicit
+        // profile's strictness rides the warnings vec
+        let (typo_cfg, warnings) = Config::parse("alert_lod = 4\n");
+        assert!(typo_cfg.alert_load.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("unknown key"), "{warnings:?}");
+        // wrong type reports too
+        let (_, warnings) = Config::parse("alert_listen_change = maybe\n");
+        assert!(warnings[0].contains("is not true/false"), "{warnings:?}");
+        // line numbers are 1-based
+        let (_, warnings) = Config::parse("# header\nalert_lod = 4\n");
+        assert!(warnings[0].starts_with("line 2:"), "{warnings:?}");
+
+        // the fold: config fills the unset, explicit CLI keeps winning
+        // the fold lives on Cli; reach it the way the tests in cli.rs do —
+        // a Cli parsed from args (clap derives Parser for it there)
+        let mut cli = {
+            use clap::Parser as _;
+            crate::cli::Cli::parse_from(["witr", "--alert-load", "8"])
+        };
+        cli.apply_config(&cfg);
+        assert_eq!(cli.alert_load, Some(8.0), "CLI wins");
+        assert_eq!(cli.alert_service_cpu, Some(80.0), "config fills");
+        assert!(cli.alert_listen_change, "bool folds in");
+        // folding twice is stable (the profile survives a reload re-fold)
+        cli.apply_config(&cfg);
+        assert_eq!(cli.alert_load, Some(8.0));
+        assert_eq!(cli.alert_service_cpu, Some(80.0));
+    }
+
+
     use super::*;
 
     #[test]
