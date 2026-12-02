@@ -1576,6 +1576,144 @@ pub fn render_compare_markdown(rows: &[crate::DiffRow]) -> String {
     out
 }
 
+/// One `--services --conns` row: a unit's connections folded, with the
+/// peers that dominate its traffic.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ServiceConnRow {
+    /// The owning unit, or "-" for sockets nothing claimed (kernel
+    /// sockets, processes that died between sweeps).
+    pub unit: String,
+    pub conns: usize,
+    /// Top peers by connection count: "addr:port ×N", busiest first.
+    pub peers: Vec<(String, usize)>,
+}
+
+/// Fold the connection table by owning unit — the pid→unit map comes
+/// from the platform (a cgroup walk), the sockets from the usual sweep.
+/// LISTEN sockets are `--ports`' turf; everything else counts.
+pub fn service_conn_rows(
+    sockets: &[crate::model::Socket],
+    pid_units: &std::collections::HashMap<crate::model::Pid, String>,
+) -> Vec<ServiceConnRow> {
+    #[derive(Default)]
+    struct Acc {
+        conns: usize,
+        peers: std::collections::BTreeMap<String, usize>,
+    }
+    let mut groups: std::collections::BTreeMap<String, Acc> =
+        std::collections::BTreeMap::new();
+    for s in sockets {
+        if s.state == "LISTEN" {
+            continue;
+        }
+        let unit = s
+            .pid
+            .and_then(|p| pid_units.get(&p))
+            .cloned()
+            .unwrap_or_else(|| "-".into());
+        let acc = groups.entry(unit).or_default();
+        acc.conns += 1;
+        if let (Some(addr), Some(port)) = (&s.peer_addr, s.peer_port) {
+            *acc.peers.entry(format!("{addr}:{port}")).or_default() += 1;
+        }
+    }
+    let mut rows: Vec<ServiceConnRow> = groups
+        .into_iter()
+        .map(|(unit, acc)| {
+            let mut peers: Vec<(String, usize)> = acc.peers.into_iter().collect();
+            peers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            peers.truncate(3);
+            ServiceConnRow {
+                unit,
+                conns: acc.conns,
+                peers,
+            }
+        })
+        .collect();
+    // busiest unit first, unclaimed last (it's the leftover, not a peer)
+    rows.sort_by(|a, b| {
+        let ka = (a.unit == "-", std::cmp::Reverse(a.conns), a.unit.clone());
+        let kb = (b.unit == "-", std::cmp::Reverse(b.conns), b.unit.clone());
+        ka.cmp(&kb)
+    });
+    rows
+}
+
+/// The `--services --conns` board: which unit talks to whom.
+pub fn render_service_conns(rows: &[ServiceConnRow], p: &Painter) -> String {
+    if rows.is_empty() {
+        return "no connections outside LISTEN on this machine\n".to_string();
+    }
+    let unit_w = rows.iter().map(|r| r.unit.len()).max().unwrap_or(4).clamp(4, 40);
+    let conns_w = rows.iter().map(|r| r.conns.to_string().len()).max().unwrap_or(5).max(5);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<unit_w$}  {:>conns_w$}  TOP PEERS",
+        "UNIT", "CONNS"
+    );
+    for r in rows {
+        let peers = if r.peers.is_empty() {
+            "-".to_string()
+        } else {
+            r.peers
+                .iter()
+                .map(|(peer, n)| format!("{peer} ×{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "{:<unit_w$}  {:>conns_w$}  {}",
+            p.bold(&r.unit),
+            r.conns,
+            peers,
+        );
+    }
+    out
+}
+
+/// `--services --conns --csv`: peers flattened into one cell.
+pub fn render_service_conns_csv(rows: &[ServiceConnRow]) -> String {
+    let mut out = String::from("unit,conns,peers\n");
+    for r in rows {
+        let peers = r
+            .peers
+            .iter()
+            .map(|(peer, n)| format!("{peer} x{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "{},{},{}\n",
+            csv_field(&r.unit),
+            r.conns,
+            csv_field(&peers),
+        ));
+    }
+    out
+}
+
+/// `--services --conns --markdown`.
+pub fn render_service_conns_markdown(rows: &[ServiceConnRow]) -> String {
+    let mut out = String::from("| UNIT | CONNS | TOP PEERS |\n|---|---|---|\n");
+    for r in rows {
+        let peers = r
+            .peers
+            .iter()
+            .map(|(peer, n)| format!("{peer} ×{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} |",
+            r.unit.replace('|', "\\|"),
+            r.conns,
+            peers,
+        );
+    }
+    out
+}
+
 /// The `--events-digest` board: which sentinel is screaming, which is
 /// asleep — fires, recovery rate, MTTR, last seen.
 pub fn render_events_digest(rows: &[crate::DigestRow], p: &Painter) -> String {
@@ -4742,6 +4880,63 @@ mod tests {
         assert!(fcsv.starts_with("host,manager,name,state,pid,mem_bytes,cpu_time_us,desc"), "{fcsv}");
         let fmd = render_services_markdown(&fleet_rows);
         assert!(fmd.starts_with("| HOST | MANAGER |"), "{fmd}");
+    }
+
+    #[test]
+    fn service_conn_rows_fold_by_unit_and_rank_peers() {
+        let s = |proto: &str, state: &str, pid: Option<i32>, peer: Option<(&str, u16)>| {
+            crate::model::Socket {
+                proto: proto.into(),
+                local_addr: "10.0.0.1".into(),
+                local_port: 1000,
+                peer_addr: peer.map(|(a, _)| a.to_string()),
+                peer_port: peer.map(|(_, p)| p),
+                state: state.into(),
+                pid,
+            }
+        };
+        let units = [(1i32, "nginx.service".to_string()), (2, "postgres.service".into())]
+            .into_iter()
+            .collect();
+        let sockets = vec![
+            // nginx talks to one peer four times
+            s("tcp", "ESTABLISHED", Some(1), Some(("10.0.0.9", 5432))),
+            s("tcp", "ESTABLISHED", Some(1), Some(("10.0.0.9", 5432))),
+            s("tcp", "ESTABLISHED", Some(1), Some(("10.0.0.9", 5432))),
+            s("tcp", "ESTABLISHED", Some(1), Some(("10.0.1.2", 80))),
+            // postgres: udp, no peer
+            s("udp", "UNCONNECTED", Some(2), None),
+            // LISTEN is --ports' turf — excluded
+            s("tcp", "LISTEN", Some(1), None),
+            // a dead owner lands on the "-" row
+            s("tcp", "ESTABLISHED", Some(99), Some(("9.9.9.9", 4444))),
+        ];
+        let rows = service_conn_rows(&sockets, &units);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        // busiest unit first
+        assert_eq!(rows[0].unit, "nginx.service");
+        assert_eq!(rows[0].conns, 4);
+        assert_eq!(
+            rows[0].peers,
+            vec![("10.0.0.9:5432".to_string(), 3), ("10.0.1.2:80".to_string(), 1)]
+        );
+        assert_eq!((rows[1].unit.as_str(), rows[1].conns), ("postgres.service", 1));
+        assert!(rows[1].peers.is_empty(), "udp without a peer stays empty");
+        // the leftover row sorts last whatever its count
+        assert_eq!(rows[2].unit, "-");
+        assert_eq!(rows[2].conns, 1);
+
+        let p = Painter::new(false);
+        let text = render_service_conns(&rows, &p);
+        assert!(text.contains("TOP PEERS") && text.contains("10.0.0.9:5432 ×3"), "{text}");
+        let csv = render_service_conns_csv(&rows);
+        assert!(csv.lines().nth(1).unwrap().starts_with("nginx.service,4,"), "{csv}");
+        let md = render_service_conns_markdown(&rows);
+        assert!(md.starts_with("| UNIT | CONNS |"), "{md}");
+        assert!(
+            render_service_conns(&[], &p).contains("no connections outside LISTEN"),
+            "empty machine renders the note"
+        );
     }
 
     #[test]

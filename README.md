@@ -207,6 +207,8 @@ Rust 实现的 [pranshuparmar/witr](https://github.com/pranshuparmar/witr)（Go�
 
 **GPU 列**（TUI，可选）：装有 NVIDIA 驱动的机器上通过 `nvidia-smi pmon` 显示每进程 SM 占用与显存（`37% 2.3G`），详情页显示完整数值；无 nvidia-smi 时该列自动隐藏，探测失败只发生一次不重复开销。同一份数据也进 **`--top gpu`** 排行榜与 **`--record`** 的 `gpu_sm` 列。
 
+**服务×连接矩阵（`--services --conns-by-unit`）**：把连接表按属主单元折叠——列 UNIT / CONNS / TOP PEERS（按连接数排的对端 top 3），"这个服务在和谁说话"的服务级出网审计。属主经 cgroup 路径归到 systemd 单元（一次 /proc 走查建 pid→单元图），无人认领的（内核 socket、扫描间隙退出的进程）归 "-" 行垫底；LISTEN 是 `--ports` 的领地不重复计。实测一屏看穿：NetworkManager → DHCP 服务器、tat_agent → 云监控端点、无人认领的外连一目了然。`/metrics` 加 `witr_service_connections{unit}` gauge（Prometheus 侧同款读数），`--json` / `--csv` / `--markdown` 同样支持
+
 **窗口裁剪（`--agg FILE --since 6h`）**：五块聚合板（进程聚合 / 用户上卷 / 哨兵回放 / 机器画像 / 对比）的输入统一按 `--since` 切片——"只看最近一小时"、"只比这个窗口"，一夜的录制里只聚该聚的段；窗口外无样本时按名报错而不是静默空板。`--compare` 的基线文件不随 `--since` 切（两侧窗口各自独立）。
 
 **哨兵体检（`--events-digest FILE`）**：从 `--events-log` 的 JSONL 统计告警频率——每个哨兵响几次、平均多久恢复（fire→配对的 recovered）、还在开着几条（`Open` 列）、最近一次何时，按响的次数降序——"哨兵装了一堆之后哪个在空转、哪个太吵该调阈值"的元报告。机器哨兵按签名分类（load / 内存 / 服务三件套 / 新监听 / 容器边缘…，签名表随哨兵语汇一起长），进程阈值按指标族归行（`process cpu` / `process memory`…）；舰队事件带 `host` 字段，逐 (主机, 哨兵) 分组。`--since N` 只看最近 N 秒（只比工作时段、只看夜里都行），`--count` 截行，`--csv` / `--markdown` / `--json` 同样支持。无目标独立操作

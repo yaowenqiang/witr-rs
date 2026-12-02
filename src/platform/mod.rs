@@ -72,6 +72,18 @@ pub fn enumerate_containers() -> Vec<Container> {
     out
 }
 
+/// pid → owning systemd unit (Linux cgroup v2; empty elsewhere).
+pub fn pid_service_map() -> std::collections::HashMap<Pid, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::pid_service_map()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::collections::HashMap::new()
+    }
+}
+
 /// Per-service cgroup disk I/O — (unit → cumulative read/write bytes).
 /// Linux cgroup v2 only; empty elsewhere.
 pub fn service_cgroup_io() -> std::collections::HashMap<String, (u64, u64)> {

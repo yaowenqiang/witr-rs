@@ -346,6 +346,39 @@ fn cgroup_owner_unit(path: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// pid → owning systemd unit: the cgroup path's LAST `.service`
+/// segment — the leaf for a unit's own processes
+/// (/system.slice/nginx.service → nginx.service), the middle segment
+/// for a unit's containers (/system.slice/prometheus.service/libpod-x.scope
+/// → prometheus.service). One /proc walk, the Services-connections
+/// matrix's attribution layer.
+pub fn pid_service_map() -> std::collections::HashMap<Pid, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<Pid>() else {
+            continue;
+        };
+        let Some(cg) = read_ok(&entry.path().join("cgroup")) else {
+            continue;
+        };
+        let Some(path) = cg.lines().find_map(|l| l.strip_prefix("0::")) else {
+            continue;
+        };
+        let unit = path
+            .trim()
+            .split('/')
+            .rev()
+            .find(|seg| seg.ends_with(".service"));
+        if let Some(unit) = unit {
+            out.insert(pid, unit.to_string());
+        }
+    }
+    out
+}
+
 /// Per-service cgroup disk I/O: (unit → cumulative read/write bytes)
 /// from each unit's io.stat — the --services IO column's raw input and
 /// the --alert-service-io sentinel's counter sweep. Linux cgroup v2

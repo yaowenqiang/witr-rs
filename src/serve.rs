@@ -1031,9 +1031,27 @@ fn scrape(platform: &dyn Platform, fds: Option<&HashMap<Pid, u64>>, trends: &mut
     }
     // listening sockets: one series per (proto, port), owner a comma-joined
     // "name (pid N)" list, scope the exposure class (internet/loopback/
-    // iface) — port sprawl and unexpected listeners at a glance
+    // iface) — port sprawl and unexpected listeners at a glance. The same
+    // socket family carries the per-unit connection counts (the
+    // services×connections matrix's gauge twin)
     let socks = platform.list_sockets().unwrap_or_default();
     let listeners = crate::snapshot::to_listeners(&socks, &procs);
+    {
+        let pid_units = crate::platform::pid_service_map();
+        let all_socks = platform.list_all_sockets().unwrap_or_default();
+        let conns = crate::render::service_conn_rows(&all_socks, &pid_units);
+        if !conns.is_empty() {
+            out.push_str("# HELP witr_service_connections Connections outside LISTEN, attributed to the owning systemd unit\n");
+            out.push_str("# TYPE witr_service_connections gauge\n");
+            for r in &conns {
+                out.push_str(&format!(
+                    "witr_service_connections{{unit=\"{}\"}} {}\n",
+                    label_escape(&r.unit),
+                    r.conns,
+                ));
+            }
+        }
+    }
     out.push_str("# HELP witr_port_listeners Listening sockets by proto and port\n");
     out.push_str("# TYPE witr_port_listeners gauge\n");
     for l in &listeners {

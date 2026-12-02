@@ -383,6 +383,15 @@ pub struct Cli {
     pub failed: bool,
 
     #[arg(
+        long = "conns-by-unit",
+        help = t(
+            "搭配 --services：把连接表按属主单元折叠成服务×连接矩阵——列 UNIT / CONNS / TOP PEERS（按连接数排的对端 top 3，\"这个服务在和谁说话\"的服务级出网审计；属主经 cgroup 路径归到 systemd 单元，无人认领的归 \"-\" 行）。--csv / --markdown / --json 同样支持",
+            "Pairs with --services: fold the connection table by owning unit into a services×connections matrix — columns UNIT / CONNS / TOP PEERS (the top-3 peers by connection count; the service-level egress audit for \"who is this service talking to\"; owners attribute through their cgroup paths to systemd units, unclaimed sockets land on the \"-\" row). --csv / --markdown / --json work too"
+        )
+    )]
+    pub services_conns: bool,
+
+    #[arg(
         long,
         help = t(
             "环境自检:逐项探测每个可选能力(systemd / journalctl / ss / nvidia-smi / 容器运行时 / kubectl / git / 权限 / cgroup v2)——可用的打勾、缺失的说明原因并列出因此沉默的旗标。信息性命令,退出码恒 0;--json 出机读版。\"GPU 列为什么是空的\"这类问题一条命令见分晓",

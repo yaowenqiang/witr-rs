@@ -7658,6 +7658,30 @@ fn main() {
     // twin). One enumerate call per invocation — the table is meant for
     // humans and scripts, not polling loops.
     if cli.services {
+        // --services --conns: the services×connections matrix — a
+        // different table from the unit list, so it branches first
+        if cli.services_conns {
+            let socks = crate::platform::get().list_all_sockets().unwrap_or_default();
+            let pid_units = platform::pid_service_map();
+            let rows = render::service_conn_rows(&socks, &pid_units);
+            if cli.json {
+                let doc = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "generated_at": util::now_unix(),
+                    "unit_count": rows.len(),
+                    "units": rows,
+                });
+                write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+            } else if cli.csv {
+                write_out(&render::render_service_conns_csv(&rows));
+            } else if cli.markdown {
+                write_out(&render::render_service_conns_markdown(&rows));
+            } else {
+                let painter = render::Painter::new(!no_color && std::io::stdout().is_terminal());
+                write_out(&render::render_service_conns(&rows, &painter));
+            }
+            std::process::exit(0);
+        }
         let mut svcs = platform::enumerate_services();
         if cli.failed {
             let failed: std::collections::HashSet<String> =
