@@ -292,14 +292,32 @@ fn reload_resolved(base: &Cli) -> Cli {
 /// The headless knobs a service definition carries: the alert set plus
 /// watch cadence and the durable outputs. Targets (bare names) ride along
 /// too — `witr-rs nginx --watch 3` is a legitimate service.
-fn service_flag_args(cli: &Cli) -> Vec<String> {
-    fn opt(a: &mut Vec<String>, flag: &str, v: Option<String>) {
+/// Bake the effective flags into a service definition's argv. `pre` is
+/// the CLI as typed (before the user-global config and --config folded
+/// in): a threshold only present because a config file supplied it is
+/// NOT baked — the unit carries `--config <path>` instead, so a profile
+/// edit plus a restart retunes the watch without reinstalling.
+fn service_flag_args(cli: &Cli, pre: &Cli) -> Vec<String> {
+    // bake only when the flag was explicitly on the command line; the
+    // value is the effective one (CLI wins over configs by the fold)
+    fn opt(
+        a: &mut Vec<String>,
+        flag: &str,
+        v: Option<String>,
+        explicit: bool,
+    ) {
         if let Some(v) = v {
-            a.push(format!("--{flag}"));
-            a.push(v);
+            if explicit {
+                a.push(format!("--{flag}"));
+                a.push(v);
+            }
         }
     }
     let mut a: Vec<String> = Vec::new();
+    if let Some(path) = &cli.config {
+        a.push("--config".into());
+        a.push(path.clone());
+    }
     if let Some(secs) = cli.watch {
         a.push("--watch".into());
         a.push(secs.max(1).to_string());
@@ -307,50 +325,56 @@ fn service_flag_args(cli: &Cli) -> Vec<String> {
     for n in &cli.names {
         a.push(n.clone());
     }
-    opt(&mut a, "alert-cpu", cli.alert_cpu.map(|v| v.to_string()));
-    opt(&mut a, "alert-mem", cli.alert_mem.map(|v| v.to_string()));
-    opt(&mut a, "alert-fd", cli.alert_fd.map(|v| v.to_string()));
-    opt(&mut a, "alert-io", cli.alert_io.map(|v| v.to_string()));
-    opt(&mut a, "alert-conn", cli.alert_conn.map(|v| v.to_string()));
-    opt(&mut a, "alert-load", cli.alert_load.map(|v| v.to_string()));
-    opt(&mut a, "alert-mem-pct", cli.alert_mem_pct.map(|v| v.to_string()));
-    opt(&mut a, "alert-count", cli.alert_count.map(|v| v.to_string()));
-    opt(&mut a, "alert-disk", cli.alert_disk.map(|v| v.to_string()));
-    opt(&mut a, "alert-net", cli.alert_net.map(|v| v.to_string()));
-    opt(&mut a, "alert-psi", cli.alert_psi.map(|v| v.to_string()));
+    opt(&mut a, "alert-cpu", cli.alert_cpu.map(|v| v.to_string()), pre.alert_cpu.is_some());
+    opt(&mut a, "alert-mem", cli.alert_mem.map(|v| v.to_string()), pre.alert_mem.is_some());
+    opt(&mut a, "alert-fd", cli.alert_fd.map(|v| v.to_string()), pre.alert_fd.is_some());
+    opt(&mut a, "alert-io", cli.alert_io.map(|v| v.to_string()), pre.alert_io.is_some());
+    opt(&mut a, "alert-conn", cli.alert_conn.map(|v| v.to_string()), pre.alert_conn.is_some());
+    opt(&mut a, "alert-load", cli.alert_load.map(|v| v.to_string()), pre.alert_load.is_some());
+    opt(&mut a, "alert-mem-pct", cli.alert_mem_pct.map(|v| v.to_string()), pre.alert_mem_pct.is_some());
+    opt(&mut a, "alert-count", cli.alert_count.map(|v| v.to_string()), pre.alert_count.is_some());
+    opt(&mut a, "alert-disk", cli.alert_disk.map(|v| v.to_string()), pre.alert_disk.is_some());
+    opt(&mut a, "alert-net", cli.alert_net.map(|v| v.to_string()), pre.alert_net.is_some());
+    opt(&mut a, "alert-psi", cli.alert_psi.map(|v| v.to_string()), pre.alert_psi.is_some());
     opt(
         &mut a,
         "alert-mem-avail-mb",
         cli.alert_mem_avail_mb.map(|v| v.to_string()),
+        pre.alert_mem_avail_mb.is_some(),
     );
     opt(
         &mut a,
         "alert-swap-pct",
         cli.alert_swap_pct.map(|v| v.to_string()),
+        pre.alert_swap_pct.is_some(),
     );
     opt(
         &mut a,
         "alert-retrans",
         cli.alert_retrans.map(|v| v.to_string()),
+        pre.alert_retrans.is_some(),
     );
     opt(
         &mut a,
         "alert-nic-drop",
         cli.alert_nic_drop.map(|v| v.to_string()),
+        pre.alert_nic_drop.is_some(),
     );
     opt(
         &mut a,
         "alert-net-per-proc",
         cli.alert_net_per_proc.map(|v| v.to_string()),
+        pre.alert_net_per_proc.is_some(),
     );
     opt(
         &mut a,
         "alert-deviation",
         cli.alert_deviation.map(|v| v.to_string()),
+        pre.alert_deviation.is_some(),
     );
-    opt(&mut a, "alert-repeat", cli.alert_repeat.map(|v| v.to_string()));
-    opt(&mut a, "alert-exec", cli.alert_exec.clone());
-    opt(&mut a, "alert-webhook", cli.alert_webhook.clone());
+    opt(&mut a, "alert-repeat", cli.alert_repeat.map(|v| v.to_string()), pre.alert_repeat.is_some());
+    opt(&mut a, "alert-exec", cli.alert_exec.clone(), pre.alert_exec.is_some());
+    opt(&mut a, "alert-webhook", cli.alert_webhook.clone(), pre.alert_webhook.is_some());
     for s in &cli.alert_silence {
         a.push("--alert-silence".into());
         a.push(s.clone());
@@ -363,12 +387,13 @@ fn service_flag_args(cli: &Cli) -> Vec<String> {
         a.push("--alert-port".into());
         a.push(p.clone());
     }
-    opt(&mut a, "events-log", cli.events_log.clone());
-    opt(&mut a, "record", cli.record.clone());
+    opt(&mut a, "events-log", cli.events_log.clone(), pre.events_log.is_some());
+    opt(&mut a, "record", cli.record.clone(), pre.record.is_some());
     opt(
         &mut a,
         "record-max-mb",
         cli.record_max_mb.map(|v| v.to_string()),
+        pre.record_max_mb.is_some(),
     );
     if cli.quiet {
         a.push("--quiet".into());
@@ -5459,6 +5484,9 @@ fn main() {
     let mut cli = cli;
     // pre-apply snapshot: SIGHUP reloads re-fold a fresh file under these
     // exact flags, so an explicit --alert-cpu still beats the file's
+    // the CLI as typed, before any config folds — the service baker uses
+    // it to tell explicit flags from config-sourced ones
+    let cli_pre = cli.clone();
     let cfg = config::Config::load();
     cli.apply_config(&cfg);
     // the explicit profile wins over the user-global config, loses to
@@ -7022,7 +7050,8 @@ fn main() {
     // and best-effort register it — a standalone mode (the point is to
     // persist what you just proved out interactively)
     if cli.install_service.is_some() {
-        let armed = cli.watch.is_some()
+        let armed = cli.config.is_some()
+            || cli.watch.is_some()
             || cli.alert_cpu.is_some()
             || cli.alert_mem.is_some()
             || cli.alert_fd.is_some()
@@ -7052,7 +7081,7 @@ fn main() {
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "witr-rs".into());
-        let args = service_flag_args(&cli);
+        let args = service_flag_args(&cli, &cli_pre);
         let body = if cfg!(target_os = "macos") {
             launchd_plist(&exe, &args)
         } else if cfg!(target_os = "linux") {
@@ -10015,6 +10044,59 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
     }
 
     #[test]
+    fn service_definitions_reference_the_profile_instead_of_config_sourced_flags() {
+        use clap::Parser as _;
+        // a config-sourced threshold is NOT baked: the unit references
+        // the profile, so an edit plus a restart retunes the watch
+        let mut cli = crate::cli::Cli::parse_from([
+            "witr-rs",
+            "--config",
+            "/etc/witr-watchdog.toml",
+            "--watch",
+            "5",
+        ]);
+        let profile = crate::config::Config::parse("alert_load = 4\n").0;
+        cli.apply_config(&profile);
+        let pre = crate::cli::Cli::parse_from(["witr-rs", "--config", "/etc/witr-watchdog.toml", "--watch", "5"]);
+        let args = service_flag_args(&cli, &pre);
+        assert_eq!(args[0], "--config");
+        assert_eq!(args[1], "/etc/witr-watchdog.toml");
+        assert!(args.contains(&"--watch".to_string()));
+        assert!(!args.contains(&"--alert-load".to_string()), "{args:?}");
+
+        // an explicit CLI threshold rides alongside the profile
+        let mut cli = crate::cli::Cli::parse_from([
+            "witr-rs",
+            "--config",
+            "/etc/witr-watchdog.toml",
+            "--alert-net",
+            "10",
+        ]);
+        cli.apply_config(&profile);
+        let pre = crate::cli::Cli::parse_from([
+            "witr-rs",
+            "--config",
+            "/etc/witr-watchdog.toml",
+            "--alert-net",
+            "10",
+        ]);
+        let args = service_flag_args(&cli, &pre);
+        let net = args.iter().position(|a| a == "--alert-net").unwrap();
+        assert_eq!(args[net + 1], "10");
+        assert!(args.contains(&"--config".to_string()), "{args:?}");
+
+        // a CLI flag the config also sets keeps the CLI value (CLI wins
+        // by the fold) and stays baked
+        let mut cli = crate::cli::Cli::parse_from(["witr-rs", "--alert-load", "4"]);
+        cli.apply_config(&crate::config::Config::parse("alert_load = 8\n").0);
+        let pre = crate::cli::Cli::parse_from(["witr-rs", "--alert-load", "4"]);
+        let args = service_flag_args(&cli, &pre);
+        let i = args.iter().position(|a| a == "--alert-load").unwrap();
+        assert_eq!(args[i + 1], "4", "{args:?}");
+        assert!(!args.contains(&"--config".to_string()));
+    }
+
+    #[test]
     fn service_definitions_carry_the_flag_set() {
         let cli = Cli::parse_from([
             "witr-rs",
@@ -10033,7 +10115,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             "/tmp/ev.jsonl",
             "--quiet",
         ]);
-        let args = service_flag_args(&cli);
+        // every flag here is CLI-typed, so pre == cli: everything bakes
+        let args = service_flag_args(&cli, &cli);
         // the serialized flag set re-parses to the same knobs
         assert_eq!(
             args,
