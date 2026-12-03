@@ -456,6 +456,10 @@ struct TuiApp {
     /// (unit, read B/s, write B/s) — the io diff's byproduct, feeding
     /// the Services tab's IO column when the sentinel arms it
     service_io_rates: Vec<(String, f64, f64)>,
+    /// (unit, connection count) — the Services tab's CONNS column,
+    /// refreshed only while the tab is visible (one socket sweep + one
+    /// cgroup walk per tick, paid by looking at it)
+    service_conns: Vec<(String, usize)>,
     /// --alert-service-io: service cgroup disk throughput threshold (MB/s)
     alert_service_io: Option<f64>,
     /// --alert-listen-change: the listening-change security sentinel
@@ -1011,6 +1015,7 @@ impl TuiApp {
             platform,
             tab: Tab::Processes,
             service_io_rates: Vec::new(),
+            service_conns: Vec::new(),
             focus: Focus::Table,
             procs: Vec::new(),
             sockets: Vec::new(),
@@ -1449,6 +1454,16 @@ impl TuiApp {
     }
 
     fn refresh(&mut self) {
+        // the Services tab's CONNS column: one socket sweep + one cgroup
+        // walk per tick, paid only while the tab is visible
+        if self.tab == Tab::Services {
+            let socks = self.platform.list_all_sockets().unwrap_or_default();
+            let units = crate::platform::pid_service_map();
+            self.service_conns = crate::render::service_conn_rows(&socks, &units)
+                .into_iter()
+                .map(|r| (r.unit, r.conns))
+                .collect();
+        }
         // brief-process capture: drain the high-frequency poller —
         // spawn-and-die events land in the ring (Events tab) and the log
         if let Some(rx) = &self.brief_rx {
@@ -6117,6 +6132,8 @@ fn services_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Frame<
         .service_io_rates
         .iter()
         .any(|(_, r, w)| *r > 0.0 || *w > 0.0);
+    // the CONNS column rides the Services tab's own socket sweep
+    let has_conns = app.service_conns.iter().any(|(_, n)| *n > 0);
     let cols = [
         ("n", "Name", ServiceSort::Name),
         ("m", "Manager", ServiceSort::Manager),
@@ -6137,6 +6154,9 @@ fn services_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Frame<
     header.push(Cell::from("CPU-time"));
     if has_io {
         header.push(Cell::from("IO"));
+    }
+    if has_conns {
+        header.push(Cell::from("Conns"));
     }
     header.push(Cell::from("Description"));
     let header = Row::new(header).style(Style::new().fg(ACCENT).bold());
@@ -6177,6 +6197,13 @@ fn services_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Frame<
                 };
                 cells.push(cell);
             }
+            if has_conns {
+                let cell = match app.service_conns.iter().find(|(u, _)| u == &s.name) {
+                    Some((_, n)) if *n > 0 => Cell::from(n.to_string()),
+                    _ => Cell::from("-"),
+                };
+                cells.push(cell);
+            }
             cells.push(Cell::from(s.desc.clone()));
             Row::new(cells)
         })
@@ -6191,6 +6218,9 @@ fn services_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Frame<
     ];
     if has_io {
         widths.push(Constraint::Length(14));
+    }
+    if has_conns {
+        widths.push(Constraint::Length(7));
     }
     widths.push(Constraint::Min(24));
     let table = Table::new(rows, widths)
