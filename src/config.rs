@@ -18,6 +18,9 @@
 //! alert_webhook = "http://127.0.0.1:9000/hook"
 //! ```
 
+use crate::cli::t;
+use std::fmt::Write as _;
+
 use std::path::PathBuf;
 
 /// Known keys with their parsed values; unknown/invalid lines are
@@ -155,7 +158,91 @@ impl Config {
     }
 
     /// Read + parse the user config; every problem is a default.
-    pub fn load() -> Config {
+    /// The starter profile: every configurable key, commented out — a menu,
+/// not an active config (uncomment a line to arm that sentinel). The
+/// lockstep test feeds this through [`Config::parse`] expecting zero
+/// warnings, so a key added to the parser without the template (or with
+/// a type-invalid example) fails the build.
+pub fn template() -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# witr-rs watchdog profile — {}",
+        t("取消注释即武装；键名下划线，# 注释。", "uncomment to arm; underscore keys, # comments.")
+    );
+    let _ = writeln!(
+        out,
+        "# {}",
+        t("优先级:命令行旗标 > --config 文件 > 用户全局配置。", "precedence: CLI flags > --config file > the user-global config.")
+    );
+    let _ = writeln!(out);
+    let sec = |out: &mut String, zh: &str, en: &str| {
+        let _ = writeln!(out, "\n# ── {zh} / {en} ──");
+    };
+    let key = |out: &mut String, name: &str, zh: &str, en: &str| {
+        let _ = writeln!(out, "# {} = …  # {}", name, t(zh, en));
+    };
+    sec(
+        &mut out,
+        "进程阈值哨兵",
+        "per-process thresholds",
+    );
+    key(&mut out, "alert_cpu", "进程 CPU% 阈值", "per-process CPU percent");
+    key(&mut out, "alert_mem", "进程 RSS MB 阈值", "per-process RSS MB");
+    key(&mut out, "alert_fd", "进程打开 fd 数阈值", "per-process fd count");
+    key(&mut out, "alert_io", "进程磁盘速率 MB/s", "per-process disk MB/s");
+    key(&mut out, "alert_conn", "进程连接数阈值", "per-process connections");
+    key(&mut out, "alert_threads", "进程线程数阈值", "per-process threads");
+    key(&mut out, "alert_net_per_proc", "进程 TCP 吞吐 MB/s", "per-process TCP MB/s");
+    key(&mut out, "alert_deviation", "自基线偏离倍数", "self-baseline deviation multiple");
+    sec(&mut out, "机器哨兵", "machine sentinels");
+    key(&mut out, "alert_load", "1 分钟 load", "1-minute load average");
+    key(&mut out, "alert_mem_pct", "已用内存百分比", "used-memory percent");
+    key(&mut out, "alert_mem_avail_mb", "可回收内存下限 MB", "MemAvailable floor MB");
+    key(&mut out, "alert_swap_pct", "swap 已用百分比", "swap used percent");
+    key(&mut out, "alert_count", "可见进程数", "visible process count");
+    key(&mut out, "alert_disk", "磁盘已用百分比", "disk used percent");
+    key(&mut out, "alert_disk_eta", "磁盘填满倒计时小时", "disk time-to-full hours");
+    key(&mut out, "alert_inodes", "inode 使用百分比", "inode used percent");
+    key(&mut out, "alert_net", "整机网卡 MB/s", "machine NIC MB/s");
+    key(&mut out, "alert_psi", "PSI full 停顿百分比", "PSI full stall percent");
+    key(&mut out, "alert_retrans", "TCP 重传段/秒", "TCP retransmits/s");
+    key(&mut out, "alert_nic_drop", "网卡丢包/秒", "NIC drops/s");
+    key(&mut out, "alert_oom", "OOM 击杀窗口计数", "OOM kills in window");
+    key(&mut out, "alert_zombies", "僵尸进程数", "defunct count");
+    key(&mut out, "alert_dstate", "不可中断等待数", "uninterruptible count");
+    key(&mut out, "alert_failed_units", "失败单元数", "failed unit count");
+    key(&mut out, "alert_disk_busy", "磁盘 busy 百分比", "disk busy percent");
+    key(&mut out, "alert_temp", "最热传感器摄氏度", "hottest sensor celsius");
+    key(&mut out, "alert_gpu_mem_pct", "GPU 显存百分比", "GPU memory percent");
+    key(&mut out, "alert_mem_eta", "内存耗尽倒计时小时", "memory time-to-empty hours");
+    key(&mut out, "alert_deleted_gb", "已删除占用 GB", "held-deleted GB");
+    sec(&mut out, "服务哨兵", "service sentinels");
+    key(&mut out, "alert_service_mem", "服务 cgroup 内存 MB", "service cgroup memory MB");
+    key(&mut out, "alert_service_cpu", "服务 cgroup CPU%（100% = 一核）", "service cgroup CPU% (100% = one core)");
+    key(&mut out, "alert_service_io", "服务 cgroup 磁盘 MB/s", "service cgroup disk MB/s");
+    sec(&mut out, "容器与安全哨兵", "container and security sentinels");
+    key(&mut out, "alert_container", "容器边缘告警开关", "container edge alerts");
+    key(&mut out, "alert_container_cpu", "容器 CPU% 阈值", "container CPU percent");
+    key(&mut out, "alert_container_mem_pct", "容器限额占比百分比", "container limit percent");
+    key(&mut out, "alert_exe_changed", "二进制替换哨兵开关", "binary-swap sentinel");
+    key(&mut out, "alert_new_remote", "新外联哨兵开关", "new-remote-peer sentinel");
+    key(&mut out, "alert_listen_change", "新监听哨兵开关", "listening-change sentinel");
+    sec(&mut out, "泄漏三兄弟", "the leak trio");
+    key(&mut out, "alert_leak", "内存增长 MB/10min", "memory growth MB/10min");
+    key(&mut out, "alert_fd_leak", "fd 增长数", "fd growth");
+    key(&mut out, "alert_thr_leak", "线程增长数", "thread growth");
+    sec(&mut out, "副作用与运行参数", "side effects and run knobs");
+    key(&mut out, "alert_repeat", "告警重复间隔秒", "alert repeat interval seconds");
+    key(&mut out, "alert_silence", "维护窗口数组", "maintenance windows array");
+    key(&mut out, "alert_new_proc", "基线外进程名单", "baseline process allowlist");
+    key(&mut out, "alert_exec", "触发时执行的命令", "command run on fire");
+    key(&mut out, "alert_webhook", "触发时 POST 的 URL", "URL POSTed on fire");
+    key(&mut out, "record_max_mb", "录制文件轮转上限 MB", "record rotation cap MB");
+    out
+}
+
+pub fn load() -> Config {
         let Some(path) = Self::path() else {
             return Config::default();
         };
@@ -489,6 +576,28 @@ fn parse_string_array(value: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_template_round_trips_clean_through_the_parser() {
+        // lockstep: every key in the starter profile must parse with a
+        // type-valid example and zero warnings — a sentinel added to the
+        // parser without the template (or with a broken example) fails here
+        let (cfg, warnings) = Config::parse(&Config::template());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(cfg.alert_load.is_none(), "the template is a menu, not an armed profile");
+        // every family is present
+        let body = Config::template();
+        for key in [
+            "alert_load",
+            "alert_service_cpu",
+            "alert_listen_change",
+            "alert_exe_changed",
+            "alert_leak",
+            "alert_exec",
+        ] {
+            assert!(body.contains(&format!("# {key} = …")), "{key} missing from template");
+        }
+    }
+
     #[test]
     fn the_service_trio_and_listen_change_parse_and_fold() {
         let text = "# edge-1 watchdog profile

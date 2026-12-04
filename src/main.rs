@@ -6403,6 +6403,39 @@ fn main() {
         std::process::exit(i32::from(failed > 0));
     }
 
+    // --config-template FILE: write the commented starter profile — the
+    // menu form of --config, same vocabulary, lockstep-tested
+    if let Some(path) = &cli.config_template {
+        if !specs.is_empty() || cli.interactive {
+            eprintln!("--config-template writes a file; drop the targets or -i");
+            std::process::exit(4);
+        }
+        if cli.watch.is_some() {
+            eprintln!("--config-template writes one file and exits; drop --watch");
+            std::process::exit(4);
+        }
+        let body = config::Config::template();
+        if let Err(e) = std::fs::write(path, &body) {
+            let p = std::path::Path::new(path);
+            if e.kind() == std::io::ErrorKind::NotFound {
+                if let Some(dir) = p.parent() {
+                    if std::fs::create_dir_all(dir).is_ok() {
+                        let _ = std::fs::write(path, &body);
+                    }
+                }
+            }
+            if !std::path::Path::new(path).exists() {
+                eprintln!("--config-template {path}: {e}");
+                std::process::exit(5);
+            }
+        }
+        let keys = body.lines().filter(|l| l.starts_with("# alert_")).count();
+        write_out(&format!(
+            "watchdog profile template written → {path} ({keys} keys, all commented — uncomment what you arm; feed it back with --config {path})"
+        ));
+        std::process::exit(0);
+    }
+
     // --export-grafana: write the ready-made Grafana dashboard JSON — a
     // no-target standalone like --snap/--diff.
     if let Some(path) = &cli.export_grafana {

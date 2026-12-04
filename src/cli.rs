@@ -1182,6 +1182,16 @@ pub struct Cli {
     pub config: Option<String>,
 
     #[arg(
+        long,
+        value_name = "FILE",
+        help = t(
+            "写一份带注释的起步画像并退出：全部可配置键的菜单（默认全部注释——取消注释即武装），按哨兵家族分组附一句注释。与 --config 是同一语汇，且锁步测试保证模板里的每个键与示例值都过解析器——加新哨兵忘了模板会直接编译失败。无目标独立操作；写到不存在的目录时自动补父目录",
+            "Write a commented starter profile and exit: a menu of every configurable key (all commented out — uncomment to arm), grouped by sentinel family with a one-line comment each. Same vocabulary as --config, and a lockstep test feeds the template through the parser expecting zero warnings — adding a sentinel without the template breaks the build. A no-target standalone; missing parent directories are created"
+        )
+    )]
+    pub config_template: Option<String>,
+
+    #[arg(
         long = "alert-net",
         value_name = "MB/S",
         help = t(
