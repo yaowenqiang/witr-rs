@@ -625,6 +625,13 @@ struct FleetSample {
     /// first — the fleet --alert-service-mem sentinel's input and the
     /// fleet --sys services line. Empty from servers predating the field.
     service_mems: Vec<(String, u64)>,
+    /// The far host's cumulative service cpu.stat — the fleet
+    /// --alert-service-cpu sentinel diffs it tick-to-tick (or across the
+    /// two --check fetches) into percent. Empty from older servers.
+    service_cpus: Vec<(String, u64)>,
+    /// The far host's cumulative service io.stat — the fleet
+    /// --alert-service-io sentinel's twin input.
+    service_ios: Vec<(String, u64, u64)>,
     /// The far host's LISTEN set — the fleet --alert-listen-change
     /// sentinel's edge input (v0.89 peers; older servers parse empty).
     listeners: Vec<(String, u16, String)>,
@@ -680,6 +687,35 @@ fn parse_system_snapshot(doc: &serde_json::Value) -> Option<FleetSample> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|u| u.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let service_cpus = s
+        .get("service_cpus")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    Some((
+                        m.get("unit")?.as_str()?.to_string(),
+                        m.get("usage_usec")?.as_u64()?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let service_ios = s
+        .get("service_ios")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    Some((
+                        m.get("unit")?.as_str()?.to_string(),
+                        m.get("read_bytes")?.as_u64()?,
+                        m.get("write_bytes")?.as_u64()?,
+                    ))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -810,6 +846,8 @@ fn parse_system_snapshot(doc: &serde_json::Value) -> Option<FleetSample> {
         nics,
         failed_units,
         service_mems,
+        service_cpus,
+        service_ios,
         listeners,
         deleted_reclaimable_mb,
         deleted_files,
@@ -954,6 +992,31 @@ fn fleet_alert_picks(
     interval: u64,
 ) -> Vec<history::SysPick> {
     let (net_rate, drop_rate, retrans_rate, _oom_window) = fleet_rates(cli, sample, st);
+    // the service cpu/io sentinels diff this tick's cumulative counters
+    // against the previous tick's (parked per host in the sampler state,
+    // the NIC counters' pattern) — first tick disarms, which is the
+    // arming streak anyway
+    let now = std::time::Instant::now();
+    let cur_cpus: std::collections::HashMap<String, u64> =
+        sample.service_cpus.iter().cloned().collect();
+    let cpu_pcts = history::service_cpu_pcts_from(
+        &cur_cpus,
+        st.service_cpu_prev.as_ref(),
+        st.service_cpu_prev_at,
+        now,
+    );
+    st.service_cpu_prev = Some(cur_cpus);
+    st.service_cpu_prev_at = Some(now);
+    let cur_ios: std::collections::HashMap<String, (u64, u64)> =
+        sample.service_ios.iter().map(|(u, r, w)| (u.clone(), (*r, *w))).collect();
+    let io_rates = history::service_io_rates_from(
+        &cur_ios,
+        st.service_io_prev.as_ref(),
+        st.service_io_prev_at,
+        now,
+    );
+    st.service_io_prev = Some(cur_ios);
+    st.service_io_prev_at = Some(now);
     let limits = history::SysAlertLimits {
         load: cli.alert_load,
         mem_pct: cli.alert_mem_pct,
@@ -997,13 +1060,15 @@ fn fleet_alert_picks(
         // peers) — the sentinel judges it here like every machine reading
         service_mem_limit: cli.alert_service_mem,
         service_mems: sample.service_mems.clone(),
-        // service cpu needs a tick-to-tick usage diff that only the far
-        // watch has — the snapshot carries no usage_usec series; io
-        // likewise (io.stat lives on the far host)
-        service_cpu_limit: None,
-        service_cpus: Vec::new(),
-        service_io_limit: None,
-        service_ios: Vec::new(),
+        // the snapshot's cumulative series diff against the parked
+        // previous tick — the fleet forms of both sentinels judge here
+        service_cpu_limit: cli.alert_service_cpu,
+        service_cpus: cpu_pcts,
+        service_io_limit: cli.alert_service_io,
+        service_ios: io_rates
+            .into_iter()
+            .map(|(u, r, w)| (u, (r + w) / 1_048_576.0))
+            .collect(),
         // the snapshot carries the far host's LISTEN set (v0.89 peers) —
         // the edge judge diffs it here; older peers parse to an empty
         // list, which seeds an honest baseline
@@ -3090,6 +3155,21 @@ fn run_check_fleet(bases: &[String], cli: &cli::Cli) -> i32 {
                         .map(|(p, port, _)| (p.clone(), *port))
                         .collect(),
                 );
+            }            // the service cpu/io sentinels seed their previous tick from
+            // this sweep too — sweep 2 diffs across the same second
+            if cli.alert_service_cpu.is_some() {
+                st.service_cpu_prev = Some(sample.service_cpus.iter().cloned().collect());
+                st.service_cpu_prev_at = Some(std::time::Instant::now());
+            }
+            if cli.alert_service_io.is_some() {
+                st.service_io_prev = Some(
+                    sample
+                        .service_ios
+                        .iter()
+                        .map(|(u, r, w)| (u.clone(), (*r, *w)))
+                        .collect(),
+                );
+                st.service_io_prev_at = Some(std::time::Instant::now());
             }
         }
     }
@@ -3103,6 +3183,28 @@ fn run_check_fleet(bases: &[String], cli: &cli::Cli) -> i32 {
                 let st = states.entry(base.clone()).or_default();
                 let (net_rate, drop_rate, retrans_rate, oom_window) =
                     fleet_rates(cli, &sample, st);
+                // the service cpu/io rates: sweep 2 diffs the snapshot's
+                // cumulative counters against sweep 1's parked values
+                let now = std::time::Instant::now();
+                let cur_cpus: std::collections::HashMap<String, u64> =
+                    sample.service_cpus.iter().cloned().collect();
+                let svc_cpu_pcts = history::service_cpu_pcts_from(
+                    &cur_cpus,
+                    st.service_cpu_prev.as_ref(),
+                    st.service_cpu_prev_at,
+                    now,
+                );
+                let cur_ios: std::collections::HashMap<String, (u64, u64)> = sample
+                    .service_ios
+                    .iter()
+                    .map(|(u, r, w)| (u.clone(), (*r, *w)))
+                    .collect();
+                let svc_io_rates = history::service_io_rates_from(
+                    &cur_ios,
+                    st.service_io_prev.as_ref(),
+                    st.service_io_prev_at,
+                    now,
+                );
                 // the listen edge: this fetch's set minus the seeded one
                 let new_listeners = if cli.alert_listen_change {
                     let seen = st.listen_seen.get_or_insert_with(Default::default);
@@ -3131,11 +3233,14 @@ fn run_check_fleet(bases: &[String], cli: &cli::Cli) -> i32 {
                     // the snapshot carries the far host's own service
                     // cgroup memory — the sentinel judges it here
                     &sample.service_mems,
-                    // service cpu needs the far watch's tick diff; the
-                    // one-shot fetch has no second sample to diff — io
-                    // likewise
-                    &[],
-                    &[],
+                    // the fleet forms of both service-rate sentinels work
+                    // off the snapshot's cumulative counters, diffed
+                    // across the two fetches
+                    &svc_cpu_pcts,
+                    &svc_io_rates
+                        .into_iter()
+                        .map(|(u, r, w)| (u, (r + w) / 1_048_576.0))
+                        .collect::<Vec<_>>(),
                     // the fleet listen edge works: sweep 1 seeded the set
                     &new_listeners,
                     net_rate,
@@ -10044,6 +10149,57 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
     }
 
     #[test]
+    fn fleet_service_rate_sentinels_diff_the_snapshot() {
+        use clap::Parser as _;
+        let cli = crate::cli::Cli::parse_from([
+            "witr",
+            "--alert-service-cpu",
+            "80",
+            "--alert-service-io",
+            "100",
+        ]);
+        let sample = |cpu: u64, r: u64, w: u64| FleetSample {
+            failed_units: Vec::new(),
+            service_mems: Vec::new(),
+            service_cpus: vec![("hog.service".into(), cpu)],
+            service_ios: vec![("pg.service".into(), r, w)],
+            listeners: Vec::new(),
+            deleted_reclaimable_mb: 0,
+            deleted_files: Vec::new(),
+            stats: crate::platform::SystemStats::default(),
+            nics: Vec::new(),
+            net: None,
+            mounts: Vec::new(),
+        };
+        let st = &mut history::SysAlertState::default();
+        // tick 1: the sweep arms, nothing fires (no previous to diff)
+        let picks = fleet_alert_picks(&cli, &sample(60_000_000, 100 << 20, 200 << 20), &[], st, 5);
+        assert!(picks.is_empty(), "{picks:?}");
+        // ticks 2..=6 (20ms apart): the cpu delta per tick reads far
+        // over 80% of a core (50M usec / 20ms), the io delta reads
+        // 80 MB/s — under 100, silent. The fifth over-tick fires the
+        // cpu sentinel, naming the unit
+        let mut fires = Vec::new();
+        for i in 0..history::ALERT_CYCLES {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // the counter ramps every tick: each delta reads 50M usec —
+            // at 20ms spacing that's 25M usec/s, far over one core
+            let cpu = 60_000_000u64 + ((i as u64 + 1) * 50_000_000);
+            fires = fleet_alert_picks(
+                &cli,
+                &sample(cpu, 500 << 20, 200 << 20),
+                &[],
+                st,
+                5,
+            );
+        }
+        let fired = fires.iter().any(|(_, d, _)| d.contains("above 80% cpu"));
+        assert!(fired, "{fires:?}");
+        // the io sentinel stayed quiet the whole soak
+        assert!(!fires.iter().any(|(_, d, _)| d.contains("MB/s disk")), "{fires:?}");
+    }
+
+    #[test]
     fn service_definitions_reference_the_profile_instead_of_config_sourced_flags() {
         use clap::Parser as _;
         // a config-sourced threshold is NOT baked: the unit references
@@ -11001,6 +11157,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let sample = FleetSample {
             failed_units: vec!["ipmi.service".into()],
             service_mems: vec![("leaky.service".into(), 768 * 1024 * 1024)],
+            service_cpus: Vec::new(),
+            service_ios: Vec::new(),
             listeners: Vec::new(),
             deleted_reclaimable_mb: 0,
             deleted_files: Vec::new(),
@@ -11060,6 +11218,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 nics: Vec::new(),
                 failed_units: Vec::new(),
                 service_mems: Vec::new(),
+                service_cpus: Vec::new(),
+                service_ios: Vec::new(),
                 listeners: Vec::new(),
                 deleted_reclaimable_mb: 0,
                 deleted_files: Vec::new(),
@@ -11237,6 +11397,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             "schema_version": SCHEMA_VERSION,
             "system": crate::serve::system_snapshot(&stats, &nics, &mounts, 42, 3, &["ipmi.service".to_string(), "lightdm.service".to_string()],
                 &[("leaky.service".to_string(), 768 * 1024 * 1024)],
+                &[("hog.service".to_string(), 60_000_000)],
+                &[("pg.service".to_string(), 100 * 1024 * 1024, 200 * 1024 * 1024)],
                 &[("tcp".to_string(), 8443u16, "nginx (pid 7)".to_string())],
                 &[crate::platform::DeletedFile {
                     pid: 900,
@@ -11251,6 +11413,15 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert_eq!(
             sample.service_mems,
             vec![("leaky.service".to_string(), 768 * 1024 * 1024)]
+        );
+        // the cpu/io sweeps round-trip for the rate sentinels
+        assert_eq!(
+            sample.service_cpus,
+            vec![("hog.service".to_string(), 60_000_000)]
+        );
+        assert_eq!(
+            sample.service_ios,
+            vec![("pg.service".to_string(), 100 * 1024 * 1024, 200 * 1024 * 1024)]
         );
         // the listener set round-trips for the edge sentinel
         assert_eq!(
@@ -11327,6 +11498,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: Vec::new(),
             service_mems: Vec::new(),
+            service_cpus: Vec::new(),
+            service_ios: Vec::new(),
             listeners: Vec::new(),
             deleted_reclaimable_mb: 0,
             deleted_files: Vec::new(),
@@ -11358,6 +11531,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                         nics: Vec::new(),
                         failed_units: Vec::new(),
                         service_mems: Vec::new(),
+                        service_cpus: Vec::new(),
+                        service_ios: Vec::new(),
                         listeners: Vec::new(),
                         deleted_reclaimable_mb: 0,
                         deleted_files: Vec::new(),
@@ -11396,6 +11571,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: Vec::new(),
             service_mems: Vec::new(),
+            service_cpus: Vec::new(),
+            service_ios: Vec::new(),
             listeners: Vec::new(),
             deleted_reclaimable_mb: 0,
             deleted_files: Vec::new(),
@@ -11456,6 +11633,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                         nics: Vec::new(),
                         failed_units: Vec::new(),
                         service_mems: Vec::new(),
+                        service_cpus: Vec::new(),
+                        service_ios: Vec::new(),
                         listeners: Vec::new(),
                         deleted_reclaimable_mb: 0,
                         deleted_files: Vec::new(),
@@ -11526,6 +11705,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: Vec::new(),
             service_mems: Vec::new(),
+            service_cpus: Vec::new(),
+            service_ios: Vec::new(),
             listeners: Vec::new(),
             deleted_reclaimable_mb: 6 * 1024,
             deleted_files: vec![crate::platform::DeletedFile {
@@ -11577,6 +11758,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: vec!["ipmi.service".into(), "lightdm.service".into()],
             service_mems: Vec::new(),
+            service_cpus: Vec::new(),
+            service_ios: Vec::new(),
             listeners: Vec::new(),
             deleted_reclaimable_mb: 6 * 1024,
             deleted_files: vec![crate::platform::DeletedFile {
@@ -11630,6 +11813,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             nics: Vec::new(),
             failed_units: Vec::new(),
             service_mems: Vec::new(),
+            service_cpus: Vec::new(),
+            service_ios: Vec::new(),
             listeners: Vec::new(),
             deleted_reclaimable_mb: 0,
             deleted_files: Vec::new(),

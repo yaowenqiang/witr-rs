@@ -420,6 +420,12 @@ pub(crate) fn system_snapshot(
     // sweep; the fleet --alert-service-mem sentinel and the cockpit's
     // services line read it here
     service_mems: &[(String, u64)],
+    // (unit, cpu.stat usage_usec) — cumulative; the fleet watch diffs
+    // tick-to-tick into per-service CPU percent
+    service_cpus: &[(String, u64)],
+    // (unit, io.stat read bytes, write bytes) — cumulative; the watch
+    // diffs into throughput
+    service_ios: &[(String, u64, u64)],
     // this tick's LISTEN set — the fleet --alert-listen-change sentinel
     // diffs it per host on the watcher side
     listeners: &[(String, u16, String)],
@@ -478,6 +484,19 @@ pub(crate) fn system_snapshot(
         "service_mems": service_mems
             .iter()
             .map(|(unit, mem)| serde_json::json!({"unit": unit, "mem_bytes": mem}))
+            .collect::<Vec<_>>(),
+        // cumulative cpu.stat / io.stat per unit — the fleet watch diffs
+        // tick-to-tick (or across its two fetches) into cpu percent and
+        // throughput; servers predating the fields parse to empty lists
+        "service_cpus": service_cpus
+            .iter()
+            .map(|(unit, us)| serde_json::json!({"unit": unit, "usage_usec": us}))
+            .collect::<Vec<_>>(),
+        "service_ios": service_ios
+            .iter()
+            .map(|(unit, r, w)| {
+                serde_json::json!({"unit": unit, "read_bytes": r, "write_bytes": w})
+            })
             .collect::<Vec<_>>(),
         "listeners": listeners
             .iter()
@@ -1525,6 +1544,16 @@ pub fn run(addr: &str, fds_enabled: bool, token: Option<&str>) -> std::io::Resul
                             .filter_map(|s| s.mem_current.map(|m| (s.name.clone(), m)))
                             .collect();
                     service_mems.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+                    let service_cpus: Vec<(String, u64)> =
+                        crate::platform::enumerate_services()
+                            .iter()
+                            .filter_map(|s| s.cpu_time_us.map(|c| (s.name.clone(), c)))
+                            .collect();
+                    let service_ios: Vec<(String, u64, u64)> =
+                        crate::platform::service_cgroup_io()
+                            .into_iter()
+                            .map(|(u, (r, w))| (u, r, w))
+                            .collect();
                     // the LISTEN set rides along — the fleet listen-change
                     // sentinel's raw input (one socket sweep per refresh)
                     let mut listeners: Vec<(String, u16, String)> =
@@ -1547,6 +1576,8 @@ pub fn run(addr: &str, fds_enabled: bool, token: Option<&str>) -> std::io::Resul
                             zombies,
                             &failed,
                             &service_mems,
+                            &service_cpus,
+                            &service_ios,
                             &listeners,
                             &deleted,
                         )
