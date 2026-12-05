@@ -129,6 +129,41 @@ pub fn run_checks() -> Vec<DoctorCheck> {
             },
             "container THR%/OOM/io attribution, witr_container_* pressure series",
         ));
+
+        // service sentinels: three cgroup reads per unit decide whether
+        // the --alert-service-* trio and the Services tab's rate columns
+        // work
+        let slice = std::path::Path::new("/sys/fs/cgroup/system.slice");
+        let units = std::fs::read_dir(slice)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".service"))
+                    .count()
+            })
+            .unwrap_or(0);
+        let counter_ok = |file: &str| {
+            std::fs::read_dir(slice)
+                .map(|mut rd| rd.any(|e| e.as_ref().map(|d| d.path().join(file).exists()).unwrap_or(false)))
+                .unwrap_or(false)
+        };
+        let cpu_ok = counter_ok("cpu.stat");
+        let io_ok = counter_ok("io.stat");
+        let mem_ok = counter_ok("memory.current");
+        let readable = [mem_ok, cpu_ok, io_ok].iter().filter(|x| **x).count();
+        out.push(check(
+            "service cgroups",
+            units > 0 && readable > 0,
+            if units == 0 {
+                "no systemd unit slices under system.slice — the service sentinels have nothing to watch".into()
+            } else if readable == 3 {
+                format!("{units} units · memory/cpu/io all readable — the full service sentinel trio arms")
+            } else {
+                format!(
+                    "{units} units · {readable}/3 counters readable (memory={mem_ok} cpu={cpu_ok} io={io_ok}) — armed sentinels whose counter is missing stay silent"
+                )
+            },
+            "--alert-service-mem/-cpu/-io, Services tab MEM/CPU-time/IO/Conns, /metrics service series",
+        ));
     }
 
     #[cfg(target_os = "macos")]
