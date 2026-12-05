@@ -2707,12 +2707,13 @@ pub struct SysFrame {
     pub zombies: usize,
     pub dstates: usize,
     pub failed_units: Vec<String>,
-    /// Top service cgroup memory: (unit, bytes), biggest first — the
-    /// "which unit is eating the box" line, shown only when nonempty
-    /// (zero dead width). Local frames carry the live sweep; fleet frames
-    /// carry the snapshot's pairs (servers predating the field stay
-    /// empty, an honest "nothing seen").
-    pub service_mems: Vec<(String, u64)>,
+    /// Top service cgroup readings: (unit, memory bytes, cpu usage_usec,
+    /// io read+write bytes), biggest by memory first — the "which unit is
+    /// eating the box" line upgraded to the full trio. Shown only when
+    /// nonempty (zero dead width). Local frames carry the live sweep;
+    /// fleet frames carry the snapshot's rows (servers predating the
+    /// cpu/io fields carry zeros there).
+    pub service_mems: Vec<(String, u64, u64, u64)>,
     /// Open-but-deleted files (the df-full-du-disagrees answer) — the
     /// line shows only when the total is nonzero. Fleet frames carry the
     /// snapshot's top holders + total; local frames carry the walk.
@@ -2877,11 +2878,20 @@ pub fn render_sys(frame: &SysFrame, p: &Painter) -> String {
     // service cgroup memory — the "which unit is eating the box" line,
     // biggest few first; dim because informative, not alarming
     if !frame.service_mems.is_empty() {
+        // mem / cpu-time / io-moved, one compact reading per unit — the
+        // trio the Services tab and the sentinels judge
         let named: Vec<String> = frame
             .service_mems
             .iter()
             .take(3)
-            .map(|(u, b)| format!("{u} {}", crate::util::fmt_bytes(*b)))
+            .map(|(u, b, us, io)| {
+                format!(
+                    "{u} {} · {} · {}",
+                    crate::util::fmt_bytes(*b),
+                    crate::util::fmt_age((*us / 1_000_000) as i64),
+                    crate::util::fmt_bytes(*io)
+                )
+            })
             .collect();
         let more = frame.service_mems.len() - named.len();
         let _ = writeln!(
@@ -3170,7 +3180,7 @@ fn sys_flat_cells(frame: &SysFrame) -> Vec<(String, String)> {
             frame
                 .service_mems
                 .first()
-                .map(|(u, _)| u.clone())
+                .map(|(u, _, _, _)| u.clone())
                 .unwrap_or_default(),
         ),
         (
@@ -3178,7 +3188,7 @@ fn sys_flat_cells(frame: &SysFrame) -> Vec<(String, String)> {
             frame
                 .service_mems
                 .first()
-                .map(|(_, b)| (b / 1024 / 1024).to_string())
+                .map(|(_, b, _, _)| (b / 1024 / 1024).to_string())
                 .unwrap_or_default(),
         ),
         ("NET_RX_MBPS".into(), f(Some(frame.net_rx_total()), 2)),
@@ -5406,7 +5416,12 @@ mod tests {
             zombies: 2,
             dstates: 1,
             failed_units: vec!["ipmi.service".into(), "lightdm.service".into(), "plymouth-quit.service".into()],
-            service_mems: vec![("leaky.service".into(), 768 * 1024 * 1024)],
+            service_mems: vec![(
+                "leaky.service".into(),
+                768 * 1024 * 1024,
+                19_476_239_407,
+                4 * 1024 * 1024 * 1024,
+            )],
             deleted_files: vec![crate::platform::DeletedFile {
                 pid: 900,
                 name: "rsyslogd".into(),
@@ -5429,10 +5444,11 @@ mod tests {
             text.contains("failed ipmi.service, lightdm.service, plymouth-quit.service"),
             "{text}"
         );
-        // the services line: cgroup memory, biggest few, dim (informative)
-        assert!(text.contains("services leaky.service 768.0M"), "{text}");
-        // the services line: cgroup memory, biggest few, dim (informative)
-        assert!(text.contains("services leaky.service 768.0M"), "{text}");
+        // the services line: the trio mem/cpu-time/io, biggest few, dim
+        assert!(
+            text.contains("services leaky.service 768.0M · 5h 24m · 4.0G"),
+            "{text}"
+        );
         assert!(text.contains("disk  /"), "fullest mount first: {text}");
         assert!(text.contains("net   eth0"));
         assert!(text.contains("temp  acpitz 54°C"));
