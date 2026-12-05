@@ -2,6 +2,8 @@
 
 [English](README.en.md) | **简体中文**
 
+**v1.0.0** —— 从 0.x 的二十五个版本走到这里：进程/端口/文件/套接字溯源、交互式 TUI 七页、**服务画像全维**（内存 / CPU-time / 磁盘 IO / 连接矩阵四维列 + 三哨兵 + 驾驶舱三件套行）、**安全三件套**（二进制替换 / 新外联 / 新监听）、**录制回看五板**（聚合 / 用户上卷 / 两窗对比 / 哨兵回放 / 机器窗口画像，`--since` 切窗）、**舰队六幕**（快照 peer-speaks:内存/CPU/IO/失败单元/监听集/服务累计读数逐主机判定）、三十余个 `--alert-*` 哨兵、零 JS 仪表盘、Prometheus 全语汇（/metrics + 7 JSON 端点 + SSE 事件流）、配置三件套（`--config-template` → `--config` → `--install-service` 引用画像文件）。**1.0 稳定性承诺**：`schema_version` 信封与 `witr_*` 指标名向后兼容；既有旗标语义不再变更，新增能力只增旗标；数据行列格式保持脚本可解析（新增列只追加在尾部）。
+
 **Why is this running?** — 给出进程名、PID、端口或文件，一路追溯它是被谁、以何种方式拉起来的。
 
 Rust 实现的 [pranshuparmar/witr](https://github.com/pranshuparmar/witr)（Go，Apache-2.0）同类工具，平台采集策略与其对齐。
