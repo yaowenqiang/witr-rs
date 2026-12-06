@@ -2745,12 +2745,13 @@ pub struct SysFrame {
     pub dstates: usize,
     pub failed_units: Vec<String>,
     /// Top service cgroup readings: (unit, memory bytes, cpu usage_usec,
-    /// io read+write bytes), biggest by memory first — the "which unit is
-    /// eating the box" line upgraded to the full trio. Shown only when
-    /// nonempty (zero dead width). Local frames carry the live sweep;
-    /// fleet frames carry the snapshot's rows (servers predating the
-    /// cpu/io fields carry zeros there).
-    pub service_mems: Vec<(String, u64, u64, u64)>,
+    /// io read+write bytes, connection count), biggest by memory first —
+    /// the "which unit is eating the box" line at its full four
+    /// dimensions, matching the Services tab. Shown only when nonempty
+    /// (zero dead width). Local frames carry the live sweep; fleet
+    /// frames join the snapshot's rows (older servers carry zeros where
+    /// their fields predate the reading).
+    pub service_mems: Vec<(String, u64, u64, u64, u64)>,
     /// Open-but-deleted files (the df-full-du-disagrees answer) — the
     /// line shows only when the total is nonzero. Fleet frames carry the
     /// snapshot's top holders + total; local frames carry the walk.
@@ -2921,13 +2922,19 @@ pub fn render_sys(frame: &SysFrame, p: &Painter) -> String {
             .service_mems
             .iter()
             .take(3)
-            .map(|(u, b, us, io)| {
-                format!(
+            .map(|(u, b, us, io, conns)| {
+                let trio = format!(
                     "{u} {} · {} · {}",
                     crate::util::fmt_bytes(*b),
                     crate::util::fmt_age((*us / 1_000_000) as i64),
                     crate::util::fmt_bytes(*io)
-                )
+                );
+                // conns only when holding some — zero dead width per unit
+                if *conns > 0 {
+                    format!("{trio} · {conns}c")
+                } else {
+                    trio
+                }
             })
             .collect();
         let more = frame.service_mems.len() - named.len();
@@ -3217,7 +3224,7 @@ fn sys_flat_cells(frame: &SysFrame) -> Vec<(String, String)> {
             frame
                 .service_mems
                 .first()
-                .map(|(u, _, _, _)| u.clone())
+                .map(|(u, _, _, _, _)| u.clone())
                 .unwrap_or_default(),
         ),
         (
@@ -3225,7 +3232,7 @@ fn sys_flat_cells(frame: &SysFrame) -> Vec<(String, String)> {
             frame
                 .service_mems
                 .first()
-                .map(|(_, b, _, _)| (b / 1024 / 1024).to_string())
+                .map(|(_, b, _, _, _)| (b / 1024 / 1024).to_string())
                 .unwrap_or_default(),
         ),
         ("NET_RX_MBPS".into(), f(Some(frame.net_rx_total()), 2)),
@@ -5482,6 +5489,7 @@ mod tests {
                 768 * 1024 * 1024,
                 19_476_239_407,
                 4 * 1024 * 1024 * 1024,
+                6,
             )],
             deleted_files: vec![crate::platform::DeletedFile {
                 pid: 900,
@@ -5507,7 +5515,7 @@ mod tests {
         );
         // the services line: the trio mem/cpu-time/io, biggest few, dim
         assert!(
-            text.contains("services leaky.service 768.0M · 5h 24m · 4.0G"),
+            text.contains("services leaky.service 768.0M · 5h 24m · 4.0G · 6c"),
             "{text}"
         );
         assert!(text.contains("disk  /"), "fullest mount first: {text}");

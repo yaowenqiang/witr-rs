@@ -1880,11 +1880,19 @@ fn sys_frame(
     let failed_units = platform.failed_units().unwrap_or_default();
     // one service sweep per frame — the failed-units sweep already pays
     // this cost class; biggest few only, the line names three
-    // the cockpit's services line: the full trio per unit (mem / cpu
-    // time / io moved), memory-ranked, top five
-    let service_mems: Vec<(String, u64, u64, u64)> = {
+    // the cockpit's services line: the four readings per unit (mem /
+    // cpu time / io moved / connections), memory-ranked, top five
+    let service_mems: Vec<(String, u64, u64, u64, u64)> = {
         let io = crate::platform::service_cgroup_io();
-        let mut rows: Vec<(String, u64, u64, u64)> =
+        let conns: std::collections::HashMap<String, u64> =
+            crate::render::service_conn_rows(
+                &platform.list_all_sockets().unwrap_or_default(),
+                &crate::platform::pid_service_map(),
+            )
+            .into_iter()
+            .map(|r| (r.unit, r.conns as u64))
+            .collect();
+        let mut rows: Vec<(String, u64, u64, u64, u64)> =
             crate::platform::enumerate_services()
                 .iter()
                 .filter_map(|s| {
@@ -1894,10 +1902,11 @@ fn sys_frame(
                         s.mem_current?,
                         s.cpu_time_us.unwrap_or(0),
                         r + w,
+                        conns.get(&s.name).cloned().unwrap_or(0),
                     ))
                 })
                 .collect();
-        rows.sort_by_key(|(_, b, _, _)| std::cmp::Reverse(*b));
+        rows.sort_by_key(|(_, b, _, _, _)| std::cmp::Reverse(*b));
         rows.truncate(5);
         rows
     };
@@ -1987,7 +1996,7 @@ fn fleet_sys_frame(
         failed_units: sample.failed_units.clone(),
         // service cgroups ride the snapshot too (v0.78 peers); older
         // servers leave it empty — an honest "nothing seen"
-        // the snapshot's trio: mem pairs joined with the cpu/io sweeps
+        // the snapshot's four readings: mem joined with cpu/io/conns
         service_mems: sample
             .service_mems
             .iter()
@@ -2004,7 +2013,13 @@ fn fleet_sys_frame(
                     .find(|(iu, _, _)| iu == u)
                     .map(|(_, r, w)| r + w)
                     .unwrap_or(0);
-                (u.clone(), *b, us, io)
+                let conns = sample
+                    .service_conns
+                    .iter()
+                    .find(|(cu, _)| cu == u)
+                    .map(|(_, n)| *n)
+                    .unwrap_or(0);
+                (u.clone(), *b, us, io, conns)
             })
             .collect(),
         deleted_files: sample.deleted_files.clone(),
@@ -11363,7 +11378,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // this fixture → zeros render honestly)
         assert_eq!(
             frame.service_mems,
-            vec![("leaky.service".to_string(), 768 * 1024 * 1024, 0, 0)]
+            vec![("leaky.service".to_string(), 768 * 1024 * 1024, 0, 0, 0)]
         );
         // 2 MB arriving on eth0 over ~60 ms → a real rx rate on the next
         // sweep
