@@ -426,6 +426,9 @@ pub(crate) fn system_snapshot(
     // (unit, io.stat read bytes, write bytes) — cumulative; the watch
     // diffs into throughput
     service_ios: &[(String, u64, u64)],
+    // (unit, connection count) — the fleet --alert-service-conns
+    // sentinel's level reading
+    service_conns: &[(String, u64)],
     // this tick's LISTEN set — the fleet --alert-listen-change sentinel
     // diffs it per host on the watcher side
     listeners: &[(String, u16, String)],
@@ -491,6 +494,10 @@ pub(crate) fn system_snapshot(
         "service_cpus": service_cpus
             .iter()
             .map(|(unit, us)| serde_json::json!({"unit": unit, "usage_usec": us}))
+            .collect::<Vec<_>>(),
+        "service_conns": service_conns
+            .iter()
+            .map(|(unit, n)| serde_json::json!({"unit": unit, "conns": n}))
             .collect::<Vec<_>>(),
         "service_ios": service_ios
             .iter()
@@ -1576,6 +1583,14 @@ pub fn run(addr: &str, fds_enabled: bool, token: Option<&str>) -> std::io::Resul
                             .into_iter()
                             .map(|(u, (r, w))| (u, r, w))
                             .collect();
+                    let service_conns: Vec<(String, u64)> = {
+                        let units = crate::platform::pid_service_map();
+                        let socks = platform.list_all_sockets().unwrap_or_default();
+                        crate::render::service_conn_rows(&socks, &units)
+                            .into_iter()
+                            .map(|r| (r.unit, r.conns as u64))
+                            .collect()
+                    };
                     // the LISTEN set rides along — the fleet listen-change
                     // sentinel's raw input (one socket sweep per refresh)
                     let mut listeners: Vec<(String, u16, String)> =
@@ -1600,6 +1615,7 @@ pub fn run(addr: &str, fds_enabled: bool, token: Option<&str>) -> std::io::Resul
                             &service_mems,
                             &service_cpus,
                             &service_ios,
+                            &service_conns,
                             &listeners,
                             &deleted,
                         )

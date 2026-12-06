@@ -587,6 +587,9 @@ pub struct SysAlertState {
     pub service_io_streak: u32,
     pub service_io_firing: bool,
     pub service_io_fired_secs: u32,
+    pub service_conns_streak: u32,
+    pub service_conns_firing: bool,
+    pub service_conns_fired_secs: u32,
     /// The listener set the --alert-listen-change sentinel has already
     /// seen — the edge detector's memory (a port fires once, when it
     /// appears; it stays in the set afterwards).
@@ -733,6 +736,11 @@ pub struct SysAlertLimits {
     /// io.stat diff; the first tick disarms like the cpu twin.
     pub service_io_limit: Option<f64>,
     pub service_ios: Vec<(String, f64)>,
+    /// --alert-service-conns: fire when any unit's non-LISTEN connection
+    /// count exceeds this — a level (no diff needed; the count is the
+    /// reading). `service_conns` carries this tick's (unit, count) pairs.
+    pub service_conns_limit: Option<u64>,
+    pub service_conns: Vec<(String, u64)>,
     /// --alert-listen-change: this tick's LISTEN set, (proto, port,
     /// owners) — the edge judge diffs it against the state's memory.
     /// The first tick only seeds the set (an honest baseline: nothing
@@ -1789,6 +1797,8 @@ pub fn system_alert_picks(
         service_cpus,
         service_io_limit,
         service_ios,
+        service_conns_limit,
+        service_conns,
         listeners,
         repeat: repeat_secs,
     } = limits;
@@ -1828,6 +1838,8 @@ pub fn system_alert_picks(
     let service_cpus = service_cpus.as_slice();
     let service_io_limit = *service_io_limit;
     let service_ios = service_ios.as_slice();
+    let service_conns_limit = *service_conns_limit;
+    let service_conns_list = service_conns.as_slice();
     let listeners = listeners.as_slice();
     let repeat_secs = *repeat_secs;
     let mut out = Vec::new();
@@ -2654,6 +2666,46 @@ pub fn system_alert_picks(
             out.push((
                 "system".to_string(),
                 format!("service disk back under {limit} MB/s"),
+                true,
+            ));
+        }
+    }
+    if let Some(limit) = service_conns_limit {
+        let mut over: Vec<(String, u64)> = service_conns_list
+            .iter()
+            .filter(|(_, n)| *n > limit)
+            .cloned()
+            .collect();
+        over.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let edge = alert_cycle_repeat(
+            &mut state.service_conns_streak,
+            &mut state.service_conns_firing,
+            !over.is_empty(),
+            &mut state.service_conns_fired_secs,
+            repeat_secs,
+            interval_secs,
+        );
+        if edge == AlertEdge::Fire {
+            let named: Vec<String> = over
+                .iter()
+                .take(3)
+                .map(|(u, n)| format!("{u} {n}"))
+                .collect();
+            out.push((
+                "system".to_string(),
+                format!(
+                    "{} service(s) above {limit} connections for {}s — {}{}",
+                    over.len(),
+                    ALERT_CYCLES as u64 * interval_secs.max(1),
+                    named.join(", "),
+                    if over.len() > named.len() { "…" } else { "" }
+                ),
+                false,
+            ));
+        } else if edge == AlertEdge::Recover {
+            out.push((
+                "system".to_string(),
+                format!("service connections back under {limit}"),
                 true,
             ));
         }
@@ -4081,6 +4133,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -4167,6 +4221,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -4295,6 +4351,78 @@ mod tests {
     }
 
     #[test]
+    fn service_conns_sentinel_fires_latches_and_recovers() {
+        let quiet = crate::platform::SystemStats::default();
+        let limits = |conns: Vec<(String, u64)>| SysAlertLimits {
+            load: None,
+            mem_pct: None,
+            count: None,
+            proc_count: 0,
+            mounts: Vec::new(),
+            disk_pct: None,
+            net_limit: None,
+            net_rate: None,
+            psi_limit: None,
+            mem_avail_floor: None,
+            swap_pct_limit: None,
+            retrans_limit: None,
+            retrans_rate: None,
+            drop_limit: None,
+            drop_rate: None,
+            oom_limit: None,
+            oom_kills: None,
+            disk_eta_hours: None,
+            mem_eta_hours: None,
+            inodes_limit: None,
+            gpu_mem_pct_limit: None,
+            gpus: Vec::new(),
+            deleted_gb_limit: None,
+            deleted_files: Vec::new(),
+            deleted_total_mb: 0,
+            disk_busy_limit: None,
+            temp_limit: None,
+            zombie_limit: None,
+            zombie_count: 0,
+            dstate_limit: None,
+            dstate_count: 0,
+            failed_limit: None,
+            failed_units: Vec::new(),
+            service_mem_limit: None,
+            service_mems: Vec::new(),
+            service_cpu_limit: None,
+            service_cpus: Vec::new(),
+            service_io_limit: None,
+            service_ios: Vec::new(),
+            service_conns_limit: Some(100),
+            service_conns: conns,
+            listeners: Vec::new(),
+            repeat: None,
+        };
+        let mut state = SysAlertState::default();
+        let over = vec![("chatty.service".to_string(), 240)];
+        let mut fires = Vec::new();
+        for _ in 0..ALERT_CYCLES {
+            fires = system_alert_picks(&quiet, &mut state, &limits(over.clone()), 3);
+        }
+        assert_eq!(fires.len(), 1, "{fires:?}");
+        assert!(fires[0].1.contains("1 service(s) above 100 connections"), "{fires:?}");
+        assert!(fires[0].1.contains("chatty.service 240"), "{fires:?}");
+        // latched
+        assert!(
+            system_alert_picks(&quiet, &mut state, &limits(over.clone()), 3).is_empty()
+        );
+        // back under → recovery
+        let recovers = system_alert_picks(
+            &quiet,
+            &mut state,
+            &limits(vec![("chatty.service".into(), 3)]),
+            3,
+        );
+        assert_eq!(recovers.len(), 1, "{recovers:?}");
+        assert!(recovers[0].1.contains("back under 100"), "{recovers:?}");
+    }
+
+    #[test]
     fn listen_change_fires_on_the_edge_once_per_port() {
         let quiet = crate::platform::SystemStats::default();
         let limits = |listeners: Vec<(String, u16, String)>| SysAlertLimits {
@@ -4337,6 +4465,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners,
             repeat: None,
         };
@@ -4467,6 +4597,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: Some(500.0),
             service_ios: ios,
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
         };
@@ -4555,6 +4687,8 @@ mod tests {
             service_cpus: pcts,
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
         };
@@ -4626,6 +4760,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
         };
@@ -4722,6 +4858,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -4930,6 +5068,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -5003,6 +5143,8 @@ mod tests {
                 service_cpus: Vec::new(),
                 service_io_limit: None,
                 service_ios: Vec::new(),
+                service_conns_limit: None,
+                service_conns: Vec::new(),
                 listeners: Vec::new(),
                 repeat: None,
             disk_busy_limit: None,
@@ -5087,6 +5229,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -5165,6 +5309,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -5304,6 +5450,8 @@ mod tests {
                 service_cpus: Vec::new(),
                 service_io_limit: None,
                 service_ios: Vec::new(),
+                service_conns_limit: None,
+                service_conns: Vec::new(),
                 listeners: Vec::new(),
                 repeat: None,
                 disk_busy_limit: None,
@@ -5409,6 +5557,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -5521,6 +5671,8 @@ mod tests {
                 service_cpus: Vec::new(),
                 service_io_limit: None,
                 service_ios: Vec::new(),
+                service_conns_limit: None,
+                service_conns: Vec::new(),
                 listeners: Vec::new(),
                 repeat: None,
                 disk_busy_limit: None,
@@ -5634,6 +5786,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -5778,6 +5932,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -5914,6 +6070,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -6004,6 +6162,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: busy_limit,
@@ -6093,6 +6253,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -6167,6 +6329,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -6248,6 +6412,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -6336,6 +6502,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,
@@ -6550,6 +6718,8 @@ mod tests {
             service_cpus: Vec::new(),
             service_io_limit: None,
             service_ios: Vec::new(),
+            service_conns_limit: None,
+            service_conns: Vec::new(),
             listeners: Vec::new(),
             repeat: None,
             disk_busy_limit: None,

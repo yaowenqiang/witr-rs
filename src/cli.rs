@@ -1162,6 +1162,16 @@ pub struct Cli {
     pub alert_listen_change: bool,
 
     #[arg(
+        long = "alert-service-conns",
+        value_name = "N",
+        help = t(
+            "服务连接哨兵：任一 systemd 服务的非 LISTEN 连接数连续 5 次采样超过该值即触发，详情按连接数点名单元——数据库连接池失控、服务突然变成扫描器、爬虫把出口占满，服务级先把名字报出来。舰队形态走快照（远端 serve 把每单元连接数塞进机器快照）。--check 双抓取间差分水位。TUI、--watch 和 --check",
+            "The service-connections sentinel: fire when any systemd service's non-LISTEN connection count exceeds this value for 5 consecutive samples, the detail naming units by count — a runaway database pool, a service that suddenly looks like a scanner, a crawler saturating the egress; the service level names it first. The fleet form rides the snapshot (the far serve puts per-unit connection counts into the machine snapshot). --check reads the waterline across its two fetches. TUI, --watch and --check"
+        )
+    )]
+    pub alert_service_conns: Option<u64>,
+
+    #[arg(
         long,
         value_name = "FILE",
         help = t(

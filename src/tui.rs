@@ -464,6 +464,8 @@ struct TuiApp {
     alert_service_io: Option<f64>,
     /// --alert-listen-change: the listening-change security sentinel
     alert_listen_change: bool,
+    /// --alert-service-conns: per-unit connection count threshold
+    alert_service_conns: Option<u64>,
     /// --alert-net: machine-wide rx+tx throughput threshold (MB/s)
     alert_net: Option<u64>,
     /// --alert-psi: PSI "full" stall percent threshold (Linux only)
@@ -746,6 +748,7 @@ pub struct Seed {
     pub alert_service_cpu: Option<f64>,
     pub alert_service_io: Option<f64>,
     pub alert_listen_change: bool,
+    pub alert_service_conns: Option<u64>,
     /// --alert-net: machine-wide rx+tx throughput threshold (MB/s)
     pub alert_net: Option<u64>,
     /// --alert-psi: PSI "full" stall percent threshold (Linux only)
@@ -839,6 +842,7 @@ impl Clone for Seed {
             alert_service_cpu: self.alert_service_cpu,
             alert_service_io: self.alert_service_io,
             alert_listen_change: self.alert_listen_change,
+            alert_service_conns: self.alert_service_conns,
             alert_net: self.alert_net,
             alert_psi: self.alert_psi,
             alert_mem_avail_mb: self.alert_mem_avail_mb,
@@ -950,6 +954,7 @@ impl Seed {
         self.alert_service_cpu = cli.alert_service_cpu;
         self.alert_service_io = cli.alert_service_io;
         self.alert_listen_change = cli.alert_listen_change;
+        self.alert_service_conns = cli.alert_service_conns;
         self.alert_container_cpu = cli.alert_container_cpu;
         self.alert_container_mem_pct = cli.alert_container_mem_pct;
         self.alert_net = cli.alert_net;
@@ -1116,6 +1121,7 @@ impl TuiApp {
             alert_service_cpu: seed.alert_service_cpu,
             alert_service_io: seed.alert_service_io,
             alert_listen_change: seed.alert_listen_change,
+            alert_service_conns: seed.alert_service_conns,
             alert_net: seed.alert_net,
             alert_psi: seed.alert_psi,
             alert_mem_avail_mb: seed.alert_mem_avail_mb,
@@ -1433,6 +1439,7 @@ impl TuiApp {
         self.alert_service_cpu = seed.alert_service_cpu;
         self.alert_service_io = seed.alert_service_io;
         self.alert_listen_change = seed.alert_listen_change;
+        self.alert_service_conns = seed.alert_service_conns;
         self.alert_container_cpu = seed.alert_container_cpu;
         self.alert_container_mem_pct = seed.alert_container_mem_pct;
         self.alert_net = seed.alert_net;
@@ -1639,6 +1646,7 @@ impl TuiApp {
                     || self.alert_service_cpu.is_some()
                     || self.alert_service_io.is_some()
                     || self.alert_listen_change
+                    || self.alert_service_conns.is_some()
                     || self.alert_net.is_some()
                     || self.alert_psi.is_some()
                     || self.alert_mem_avail_mb.is_some()
@@ -1719,6 +1727,14 @@ impl TuiApp {
                     } else {
                         Vec::new()
                     };
+                    let service_conns = if self.alert_service_conns.is_some() {
+                        self.service_conns
+                            .iter()
+                            .map(|(u, n)| (u.clone(), *n as u64))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let listeners = if self.alert_listen_change {
                         let socks = self.platform.list_all_sockets().unwrap_or_default();
                         let mut ls = crate::snapshot::to_listeners(&socks, &self.procs);
@@ -1794,6 +1810,8 @@ impl TuiApp {
                             .iter()
                             .map(|(u, r, w)| (u.clone(), (r + w) / 1_048_576.0))
                             .collect(),
+                        service_conns_limit: self.alert_service_conns,
+                        service_conns,
                         listeners,
                         repeat: self.alert_repeat,
                     };
@@ -11376,6 +11394,7 @@ mod tests {
                 alert_service_cpu: None,
                 alert_service_io: None,
                 alert_listen_change: false,
+                alert_service_conns: None,
                 alert_repeat: None,
                 alert_load: None,
                 alert_mem_pct: None,
