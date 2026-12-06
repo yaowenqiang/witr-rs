@@ -639,6 +639,28 @@ fn scrape(platform: &dyn Platform, fds: Option<&HashMap<Pid, u64>>, trends: &mut
     // with readable cgroup counters emit series, so platforms without
     // systemd cgroups leave both families out entirely.
     let services = crate::platform::enumerate_services();
+    let svc_devices: Vec<(String, Vec<crate::model::ContainerDeviceIo>)> =
+        crate::platform::service_cgroup_io_by_device()
+            .into_iter()
+            .collect();
+    if !svc_devices.is_empty() {
+        out.push_str("# HELP witr_service_device_io_bytes_total Systemd service cgroup disk I/O per device (which service hammers which disk)\n");
+        out.push_str("# TYPE witr_service_device_io_bytes_total counter\n");
+        for (unit, devices) in &svc_devices {
+            for d in devices {
+                out.push_str(&format!(
+                    "witr_service_device_io_bytes_total{{unit=\"{unit}\",device=\"{}\",direction=\"read\"}} {}\n",
+                    label_escape(&d.device),
+                    d.read_bytes,
+                ));
+                out.push_str(&format!(
+                    "witr_service_device_io_bytes_total{{unit=\"{unit}\",device=\"{}\",direction=\"write\"}} {}\n",
+                    label_escape(&d.device),
+                    d.write_bytes,
+                ));
+            }
+        }
+    }
     let svc_ios: Vec<(String, u64, u64)> = crate::platform::service_cgroup_io()
         .into_iter()
         .map(|(u, (r, w))| (u, r, w))

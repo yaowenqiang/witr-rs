@@ -4825,6 +4825,7 @@ mod tests {
                 mem_current: None,
                 cpu_time_us: None,
                 host: None,
+                io_by_device: None,
             }
         };
         let mut svcs = vec![
@@ -4962,12 +4963,18 @@ mod tests {
             "pid": 7,
             "mem_current": 7340032,
             "cpu_time_us": 19476239407u64,
+            "io_by_device": [
+                {"device": "vda", "read_bytes": 100, "write_bytes": 200}
+            ],
         });
         let s: crate::model::Service = serde_json::from_value(row).unwrap();
         assert_eq!(s.name, "nginx.service");
         assert_eq!(s.pid, Some(7));
         assert_eq!(s.mem_current, Some(7_340_032));
         assert_eq!(s.cpu_time_us, Some(19_476_239_407));
+        let devices = s.io_by_device.unwrap();
+        assert_eq!(devices[0].device, "vda");
+        assert_eq!((devices[0].read_bytes, devices[0].write_bytes), (100, 200));
         assert_eq!(s.host, None);
         // an old peer without the resource fields still parses
         let bare = serde_json::json!({

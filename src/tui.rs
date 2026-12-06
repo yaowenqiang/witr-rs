@@ -9989,6 +9989,7 @@ mod tests {
             mem_current: None,
             cpu_time_us: None,
             host: None,
+            io_by_device: None,
         }];
         app.table_state.select(Some(0));
         app.open_service_detail();

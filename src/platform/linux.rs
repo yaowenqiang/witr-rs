@@ -346,6 +346,48 @@ fn cgroup_owner_unit(path: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Per-service cgroup disk I/O resolved per device — (unit → [(device,
+/// read, write)]) from each unit's io.stat, the major:minor prefixes
+/// matched against /proc/diskstats into kernel device names (the
+/// container attribution's twin at the service layer). Linux cgroup v2
+/// only; empty elsewhere.
+pub fn service_cgroup_io_by_device()
+-> std::collections::HashMap<String, Vec<crate::model::ContainerDeviceIo>> {
+    let names = device_name_map();
+    let mut out = std::collections::HashMap::new();
+    let root = std::path::Path::new("/sys/fs/cgroup/system.slice");
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(unit) = fname.to_str() else {
+            continue;
+        };
+        if !unit.ends_with(".service") {
+            continue;
+        }
+        let Some(text) = read_ok(&entry.path().join("io.stat")) else {
+            continue;
+        };
+        let devices = parse_io_stat_devices(&text, &names);
+        if !devices.is_empty() {
+            out.insert(
+                unit.to_string(),
+                devices
+                    .into_iter()
+                    .map(|(d, r, w)| crate::model::ContainerDeviceIo {
+                        device: d,
+                        read_bytes: r,
+                        write_bytes: w,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    out
+}
+
 /// pid → owning systemd unit: the cgroup path's LAST `.service`
 /// segment — the leaf for a unit's own processes
 /// (/system.slice/nginx.service → nginx.service), the middle segment
@@ -2336,6 +2378,24 @@ fn classify_cgroup(path: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn service_device_rows_parse_and_map_device_names() {
+        // pure pieces: parse_io_stat_devices resolves major:minor through
+        // the diskstats map; an unmapped device keeps its raw name
+        let names = [((253u64, 0u64), "vda".to_string())].into_iter().collect();
+        let rows = parse_io_stat_devices(
+            "253:0 rbytes=100 wbytes=200 rios=1 wios=2 dbytes=0 dios=0\n7:0 rbytes=5 wbytes=6\n",
+            &names,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            ("vda".to_string(), 100, 200),
+            "the mapped device wins"
+        );
+        assert_eq!(rows[1], ("7:0".to_string(), 5, 6), "unmapped keeps major:minor");
+    }
+
     #[test]
     fn cgroup_owner_unit_names_the_middle_service_segment() {
         // quadlet-style: the unit wraps the container scope

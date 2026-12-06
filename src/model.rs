@@ -207,7 +207,7 @@ pub struct Container {
 }
 
 /// One container's cumulative I/O against one device.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContainerDeviceIo {
     pub device: String,
     pub read_bytes: u64,
@@ -235,6 +235,11 @@ pub struct Service {
     /// cgroup cpu.stat usage_usec (cumulative, µs) — same platform scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_time_us: Option<u64>,
+    /// cgroup io.stat resolved per device — the "which service hammers
+    /// which disk" layer between the process table and the containers.
+    /// Linux systemd only; None elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_by_device: Option<Vec<ContainerDeviceIo>>,
     /// The fleet label (bare host:port) this unit came from — set by the
     /// fleet --services merge when more than one peer is in play. Local
     /// runs and single-host remote leave it None, exactly like

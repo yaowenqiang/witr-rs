@@ -72,6 +72,20 @@ pub fn enumerate_containers() -> Vec<Container> {
     out
 }
 
+/// Per-service cgroup disk I/O resolved per device — the "which service
+/// hammers which disk" layer. Linux cgroup v2 only; empty elsewhere.
+pub fn service_cgroup_io_by_device()
+-> std::collections::HashMap<String, Vec<crate::model::ContainerDeviceIo>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::service_cgroup_io_by_device()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::collections::HashMap::new()
+    }
+}
+
 /// pid → owning systemd unit (Linux cgroup v2; empty elsewhere).
 pub fn pid_service_map() -> std::collections::HashMap<Pid, String> {
     #[cfg(target_os = "linux")]
@@ -414,10 +428,14 @@ pub fn enumerate_services() -> Vec<Service> {
         }
     };
     let resources = service_cgroup_resources();
+    let io_by_device = service_cgroup_io_by_device();
     for svc in &mut out {
         if let Some((mem, cpu)) = resources.get(&svc.name) {
             svc.mem_current = Some(*mem);
             svc.cpu_time_us = Some(*cpu);
+        }
+        if let Some(devices) = io_by_device.get(&svc.name) {
+            svc.io_by_device = Some(devices.clone());
         }
     }
     out
@@ -488,6 +506,7 @@ pub fn parse_systemctl_units(text: &str) -> Vec<Service> {
                 mem_current: None,
                 cpu_time_us: None,
                 host: None,
+                io_by_device: None,
                 name: unit,
                 state: if active == "active" {
                     format!("active/{sub}")
@@ -907,6 +926,7 @@ pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
                 mem_current: None,
                 cpu_time_us: None,
                 host: None,
+                io_by_device: None,
                 name: label.to_string(),
                 state: if pid.is_some() {
                     "running".into()
@@ -958,6 +978,7 @@ pub fn parse_scm_services(text: &str) -> Vec<Service> {
                 mem_current: None,
                 cpu_time_us: None,
                 host: None,
+                io_by_device: None,
                 state: get("State").to_string(),
                 name,
                 desc: get("DisplayName").to_string(),
