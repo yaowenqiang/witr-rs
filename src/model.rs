@@ -246,6 +246,11 @@ pub struct Service {
     /// [`Process::host`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The unit's non-LISTEN connection count from the peer's snapshot —
+    /// set by the fleet --services merge; local tables leave it None and
+    /// the CONNS column hides (zero dead width).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conns: Option<u64>,
 }
 
 impl Container {

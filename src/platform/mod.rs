@@ -506,6 +506,7 @@ pub fn parse_systemctl_units(text: &str) -> Vec<Service> {
                 mem_current: None,
                 cpu_time_us: None,
                 host: None,
+                conns: None,
                 io_by_device: None,
                 name: unit,
                 state: if active == "active" {
@@ -926,6 +927,7 @@ pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
                 mem_current: None,
                 cpu_time_us: None,
                 host: None,
+                conns: None,
                 io_by_device: None,
                 name: label.to_string(),
                 state: if pid.is_some() {
@@ -978,6 +980,7 @@ pub fn parse_scm_services(text: &str) -> Vec<Service> {
                 mem_current: None,
                 cpu_time_us: None,
                 host: None,
+                conns: None,
                 io_by_device: None,
                 state: get("State").to_string(),
                 name,

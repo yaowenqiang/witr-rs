@@ -1958,6 +1958,15 @@ pub fn render_services(svcs: &[crate::model::Service], p: &Painter) -> String {
     // saying which machine owns each
     let fleet = svcs.iter().any(|s| s.host.is_some());
     let mgr_w = svcs.iter().map(|s| s.manager.len()).max().unwrap_or(7).max(7);
+    // the CONNS column appears when the fleet merge carried counts —
+    // local tables leave them None and the column hides
+    let has_conns = svcs.iter().any(|s| s.conns.is_some());
+    let conns_w = svcs
+        .iter()
+        .map(|s| s.conns.map(|n| n.to_string().len()).unwrap_or(1))
+        .max()
+        .unwrap_or(5)
+        .max(5);
     let name_w = svcs
         .iter()
         .map(|s| s.name.len())
@@ -1992,9 +2001,14 @@ pub fn render_services(svcs: &[crate::model::Service], p: &Painter) -> String {
     } else {
         String::new()
     };
+    let conns_head = if has_conns {
+        format!("{:>conns_w$}  ", "CONNS")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "{host_prefix}{mgr_h:<mgr_w$}  {name_h:<name_w$}  {state_h:<state_w$}  {pid_h:>pid_w$}  {mem_h:>mem_w$}  {cpu_h:>cpu_w$}  {desc_h}"
+        "{host_prefix}{mgr_h:<mgr_w$}  {name_h:<name_w$}  {state_h:<state_w$}  {pid_h:>pid_w$}  {conns_head}{mem_h:>mem_w$}  {cpu_h:>cpu_w$}  {desc_h}"
     );
     for s in svcs {
         let host_cell = if fleet {
@@ -2002,9 +2016,17 @@ pub fn render_services(svcs: &[crate::model::Service], p: &Painter) -> String {
         } else {
             String::new()
         };
+        let conns_cell = if has_conns {
+            format!(
+                "{:>conns_w$}  ",
+                s.conns.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "{host_cell}{:<mgr_w$}  {:<name_w$}  {:<state_w$}  {:>pid_w$}  {:>mem_w$}  {:>cpu_w$}  {}",
+            "{host_cell}{:<mgr_w$}  {:<name_w$}  {:<state_w$}  {:>pid_w$}  {conns_cell}{:>mem_w$}  {:>cpu_w$}  {}",
             s.manager,
             s.name,
             p.dim(&s.state),
@@ -2021,14 +2043,21 @@ pub fn render_services(svcs: &[crate::model::Service], p: &Painter) -> String {
 /// mem/cpu = the platform doesn't expose the cgroup counters).
 pub fn render_services_csv(svcs: &[crate::model::Service]) -> String {
     let fleet = svcs.iter().any(|s| s.host.is_some());
-    let mut out = String::from(if fleet {
-        "host,manager,name,state,pid,mem_bytes,cpu_time_us,desc\n"
-    } else {
-        "manager,name,state,pid,mem_bytes,cpu_time_us,desc\n"
-    });
+    let has_conns = svcs.iter().any(|s| s.conns.is_some());
+    let host_head = if fleet { "host," } else { "" };
+    let conns_head = if has_conns { "conns," } else { "" };
+    let mut out = format!(
+        "{host_head}manager,name,state,pid,{conns_head}mem_bytes,cpu_time_us,desc\n"
+    );
     for s in svcs {
         if fleet {
             out.push_str(&format!("{},", csv_field(s.host.as_deref().unwrap_or_default())));
+        }
+        if has_conns {
+            out.push_str(&format!(
+                "{},",
+                s.conns.map(|n| n.to_string()).unwrap_or_default()
+            ));
         }
         out.push_str(&format!(
             "{},{},{},{},{},{},{}\n",
@@ -2047,20 +2076,28 @@ pub fn render_services_csv(svcs: &[crate::model::Service]) -> String {
 /// `--services --markdown`: the same rows pasted into docs and issues.
 pub fn render_services_markdown(svcs: &[crate::model::Service]) -> String {
     let fleet = svcs.iter().any(|s| s.host.is_some());
-    let mut out = String::from(if fleet {
-        "| HOST | MANAGER | NAME | STATE | PID | MEM | CPU-TIME | DESCRIPTION |\n|---|---|---|---|---|---|---|---|\n"
-    } else {
-        "| MANAGER | NAME | STATE | PID | MEM | CPU-TIME | DESCRIPTION |\n|---|---|---|---|---|---|---|\n"
-    });
+    let has_conns = svcs.iter().any(|s| s.conns.is_some());
+    let host_head = if fleet { " HOST |" } else { "" };
+    let conns_head = if has_conns { " CONNS |" } else { "" };
+    let host_row = if fleet { "---|" } else { "" };
+    let conns_row = if has_conns { "---|" } else { "" };
+    let mut out = format!(
+        "|{host_head} MANAGER | NAME | STATE | PID |{conns_head} MEM | CPU-TIME | DESCRIPTION |\n|{host_row}---|---|---|---|{conns_row}---|---|---|\n"
+    );
     for s in svcs {
         let host_cell = if fleet {
-            format!("{} | ", s.host.clone().unwrap_or_else(|| "-".into()))
+            format!(" {} |", s.host.clone().unwrap_or_else(|| "-".into()))
+        } else {
+            String::new()
+        };
+        let conns_cell = if has_conns {
+            format!(" {} |", s.conns.map(|n| n.to_string()).unwrap_or_else(|| "-".into()))
         } else {
             String::new()
         };
         let _ = writeln!(
             out,
-            "| {host_cell}{} | {} | {} | {} | {} | {} | {} |",
+            "|{host_cell} {} | {} | {} | {} |{conns_cell} {} | {} | {} |",
             s.manager,
             s.name,
             s.state,
@@ -4826,6 +4863,7 @@ mod tests {
                 cpu_time_us: None,
                 host: None,
                 io_by_device: None,
+                conns: None,
             }
         };
         let mut svcs = vec![
@@ -4891,6 +4929,22 @@ mod tests {
         assert!(fcsv.starts_with("host,manager,name,state,pid,mem_bytes,cpu_time_us,desc"), "{fcsv}");
         let fmd = render_services_markdown(&fleet_rows);
         assert!(fmd.starts_with("| HOST | MANAGER |"), "{fmd}");
+
+        // the CONNS column rides the fleet merge's counts: appears when
+        // any unit carries one, "-" for the units without
+        let mut conns_rows = with_res.clone();
+        conns_rows[0].conns = Some(12);
+        let ctext = render_services(&conns_rows, &p);
+        assert!(ctext.contains("CONNS"), "{ctext}");
+        assert!(ctext.contains("12") && ctext.contains("  - "), "{ctext}");
+        assert!(!table.contains("CONNS"), "local table hides it: {table}");
+        let ccsv = render_services_csv(&conns_rows);
+        assert!(
+            ccsv.starts_with("manager,name,state,pid,conns,mem_bytes,cpu_time_us,desc"),
+            "{ccsv}"
+        );
+        let cmd = render_services_markdown(&conns_rows);
+        assert!(cmd.contains(" CONNS |"), "{cmd}");
     }
 
     #[test]

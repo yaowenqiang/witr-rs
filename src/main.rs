@@ -1330,17 +1330,21 @@ fn remote_mode(bases: &[String], cli: &cli::Cli, no_color: bool) {
         // one sweep: per-peer unit table (+ the snapshot's failed list
         // when --failed asks) merged, running units first
         let sweep = |failed_lists: &mut HashMap<String, Vec<String>>,
+                     conns_lists: &mut HashMap<String, Vec<(String, u64)>>,
                      failed_peers: &mut usize|
          -> Vec<crate::model::Service> {
-            if cli.failed {
-                for base in bases {
-                    match fetch_fleet(base) {
-                        Ok((_, Some(sample))) => {
-                            failed_lists.insert(base.clone(), sample.failed_units);
-                        }
-                        _ => {
-                            failed_lists.insert(base.clone(), Vec::new());
-                        }
+            // one snapshot fetch per peer feeds both --failed and the
+            // CONNS column (the counts are levels — the snapshot's
+            // numbers judge directly)
+            for base in bases {
+                match fetch_fleet(base) {
+                    Ok((_, Some(sample))) => {
+                        failed_lists.insert(base.clone(), sample.failed_units.clone());
+                        conns_lists.insert(base.clone(), sample.service_conns.clone());
+                    }
+                    _ => {
+                        failed_lists.insert(base.clone(), Vec::new());
+                        conns_lists.insert(base.clone(), Vec::new());
                     }
                 }
             }
@@ -1353,6 +1357,13 @@ fn remote_mode(bases: &[String], cli: &cli::Cli, no_color: bool) {
                             for s in table.iter_mut() {
                                 s.host = Some(label.clone());
                             }
+                        }
+                        // the CONNS column rides the peer's snapshot
+                        for s in table.iter_mut() {
+                            s.conns = conns_lists
+                                .get(base)
+                                .and_then(|l| l.iter().find(|(u, _)| u == &s.name))
+                                .map(|(_, n)| *n);
                         }
                         if cli.failed {
                             let failed: std::collections::HashSet<&str> = failed_lists
@@ -1374,13 +1385,14 @@ fn remote_mode(bases: &[String], cli: &cli::Cli, no_color: bool) {
         };
         let mut failed_peers = 0usize;
         let mut failed_lists: HashMap<String, Vec<String>> = HashMap::new();
+        let mut conns_lists: HashMap<String, Vec<(String, u64)>> = HashMap::new();
         if cli.watch.is_some() {
             // the fleet family's text refresh: clear, header, re-merge
             let interval = cli.watch.unwrap_or(3).max(1);
             install_sigint_flag();
             let mut ticks = 0u64;
             loop {
-                let svcs = sweep(&mut failed_lists, &mut failed_peers);
+                let svcs = sweep(&mut failed_lists, &mut conns_lists, &mut failed_peers);
                 if !cli.quiet {
                     write_out("\x1b[2J\x1b[1;1H");
                     let now = util::fmt_time(util::now_unix());
@@ -1401,7 +1413,7 @@ fn remote_mode(bases: &[String], cli: &cli::Cli, no_color: bool) {
                 }
             }
         }
-        let svcs = sweep(&mut failed_lists, &mut failed_peers);
+        let svcs = sweep(&mut failed_lists, &mut conns_lists, &mut failed_peers);
         if cli.json {
             let doc = serde_json::json!({
                 "schema_version": SCHEMA_VERSION,

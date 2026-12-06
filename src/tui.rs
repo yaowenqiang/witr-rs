@@ -10008,6 +10008,7 @@ mod tests {
             cpu_time_us: None,
             host: None,
             io_by_device: None,
+            conns: None,
         }];
         app.table_state.select(Some(0));
         app.open_service_detail();
