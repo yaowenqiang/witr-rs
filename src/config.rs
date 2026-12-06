@@ -68,6 +68,7 @@ pub struct Config {
     pub alert_service_cpu: Option<f64>,
     pub alert_service_io: Option<f64>,
     pub alert_listen_change: Option<bool>,
+    pub alert_service_conns: Option<u64>,
     pub alert_deleted_gb: Option<f64>,
     pub alert_exe_changed: Option<bool>,
     pub alert_new_remote: Option<bool>,
@@ -221,6 +222,7 @@ pub fn template() -> String {
     key(&mut out, "alert_service_mem", "服务 cgroup 内存 MB", "service cgroup memory MB");
     key(&mut out, "alert_service_cpu", "服务 cgroup CPU%（100% = 一核）", "service cgroup CPU% (100% = one core)");
     key(&mut out, "alert_service_io", "服务 cgroup 磁盘 MB/s", "service cgroup disk MB/s");
+    key(&mut out, "alert_service_conns", "服务连接数水位", "service connection waterline");
     sec(&mut out, "容器与安全哨兵", "container and security sentinels");
     key(&mut out, "alert_container", "容器边缘告警开关", "container edge alerts");
     key(&mut out, "alert_container_cpu", "容器 CPU% 阈值", "container CPU percent");
@@ -506,6 +508,7 @@ fn set_alert(key: &str, value: &str, cfg: &mut Config) -> Result<(), String> {
             .parse::<bool>()
             .map(|v| cfg.alert_listen_change = Some(v))
             .map_err(|_| format!("{key} {value:?} is not true/false")),
+        "alert_service_conns" => int(&mut cfg.alert_service_conns),
         "alert_mem_eta" => num(&mut cfg.alert_mem_eta),
         "alert_disk_busy" => num(&mut cfg.alert_disk_busy),
         "alert_temp" => num(&mut cfg.alert_temp),
@@ -606,6 +609,7 @@ alert_service_cpu = 80
 alert_service_mem = 512
 alert_service_io = 200.5
 alert_listen_change = true
+alert_service_conns = 200
 ";
         let (cfg, warnings) = Config::parse(text);
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -614,6 +618,7 @@ alert_listen_change = true
         assert_eq!(cfg.alert_service_mem, Some(512));
         assert_eq!(cfg.alert_service_io, Some(200.5));
         assert_eq!(cfg.alert_listen_change, Some(true));
+        assert_eq!(cfg.alert_service_conns, Some(200));
 
         // a typo'd sentinel is reported, not swallowed — the explicit
         // profile's strictness rides the warnings vec

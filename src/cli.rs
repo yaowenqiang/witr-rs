@@ -265,6 +265,7 @@ impl Cli {
         self.alert_service_cpu = self.alert_service_cpu.or(cfg.alert_service_cpu);
         self.alert_service_io = self.alert_service_io.or(cfg.alert_service_io);
         self.alert_listen_change = self.alert_listen_change || cfg.alert_listen_change.unwrap_or(false);
+        self.alert_service_conns = self.alert_service_conns.or(cfg.alert_service_conns);
         self.alert_deviation = self.alert_deviation.or(cfg.alert_deviation);
         self.record_max_mb = self.record_max_mb.or(cfg.record_max_mb);
         self.alert_repeat = self.alert_repeat.or(cfg.alert_repeat);

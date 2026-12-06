@@ -219,7 +219,7 @@ Rust 实现的 [pranshuparmar/witr](https://github.com/pranshuparmar/witr)（Go�
 
 **配置进服务（`--config` × `--install-service`）**：烘焙 systemd/launchd/schtasks 定义时，来自配置文件的哨兵**不进命令行**——单元直接引用 `--config /etc/witr-watchdog.toml`，改画像 + 重启服务即重调看门狗，无需重装；命令行旗标（CLI 优先）照常烘焙。仅 `--config` 无旗标也合法（哨兵在画像里），烘焙出的单元只带 `--config <路径>`。
 
-**看门狗配置文件（`--config FILE`）**：从显式配置文件读哨兵与运行参数——与用户全局配置同一个 flat-TOML 子集（`key = value`、`#` 注释、键名下划线），一份可版本控制、可逐主机调阈值的看门狗画像：`alert_load = 4` / `alert_service_cpu = 80` / `alert_listen_change = true` / `alert_repeat = 300` / `alert_exec = "…"`…（service 三件套与 listen-change 都在语汇里）。优先级：命令行旗标 > `--config` 文件 > 用户全局配置（SIGHUP 重载也保持该序）；**显式文件从严**——未知键与类型错按名报错退出 4（拼错的哨兵不该被静默跳过，否则等于静默解除武装），全局用户配置保持宽松告警。无目标旗标，可与 `--watch` / `--check` / `-i` 任意搭配
+**看门狗配置文件（`--config FILE`）**：从显式配置文件读哨兵与运行参数——与用户全局配置同一个 flat-TOML 子集（`key = value`、`#` 注释、键名下划线），一份可版本控制、可逐主机调阈值的看门狗画像：`alert_load = 4` / `alert_service_cpu = 80` / `alert_listen_change = true` / `alert_repeat = 300` / `alert_exec = "…"`…（service 四件套——内存/CPU/磁盘/连接——与 listen-change 都在语汇里；模板与解析器锁步，加哨兵必须同步模板）。优先级：命令行旗标 > `--config` 文件 > 用户全局配置（SIGHUP 重载也保持该序）；**显式文件从严**——未知键与类型错按名报错退出 4（拼错的哨兵不该被静默跳过，否则等于静默解除武装），全局用户配置保持宽松告警。无目标旗标，可与 `--watch` / `--check` / `-i` 任意搭配
 
 **哨兵体检（`--events-digest FILE`）**：从 `--events-log` 的 JSONL 统计告警频率——每个哨兵响几次、平均多久恢复（fire→配对的 recovered）、还在开着几条（`Open` 列）、最近一次何时，按响的次数降序——"哨兵装了一堆之后哪个在空转、哪个太吵该调阈值"的元报告。机器哨兵按签名分类（load / 内存 / 服务三件套 / 新监听 / 容器边缘…，签名表随哨兵语汇一起长），进程阈值按指标族归行（`process cpu` / `process memory`…）；舰队事件带 `host` 字段，逐 (主机, 哨兵) 分组。`--since N` 只看最近 N 秒（只比工作时段、只看夜里都行），`--count` 截行，`--csv` / `--markdown` / `--json` 同样支持。无目标独立操作
 
