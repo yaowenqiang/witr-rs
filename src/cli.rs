@@ -399,8 +399,8 @@ pub struct Cli {
     #[arg(
         long,
         help = t(
-            "环境自检:逐项探测每个可选能力(systemd / journalctl / ss / nvidia-smi / 容器运行时 / kubectl / git / 权限 / cgroup v2)——可用的打勾、缺失的说明原因并列出因此沉默的旗标。信息性命令,退出码恒 0;--json 出机读版。\"GPU 列为什么是空的\"这类问题一条命令见分晓",
-            "The environment self-check: probes every optional capability live (systemd / journalctl / ss / nvidia-smi / container runtimes / kubectl / git / privileges / cgroup v2) — available ones ticked, missing ones explained with the flags that go silent without them. Informational, exit 0 always; --json emits the machine-readable version. \"Why is the GPU column empty\" — one command answers"
+            "环境自检:逐项探测每个可选能力(systemd / journalctl / ss / nvidia-smi / 容器运行时 / kubectl / git / 权限 / cgroup v2 / 服务 cgroup 三计数器 / socket 归因)——可用的打勾、缺失的说明原因并列出因此沉默的旗标。信息性命令,退出码恒 0;--json 出机读版。\"GPU 列为什么是空的\"这类问题一条命令见分晓",
+            "The environment self-check: probes every optional capability live (systemd / journalctl / ss / nvidia-smi / container runtimes / kubectl / git / privileges / cgroup v2 / service cgroup counters / socket attribution) — available ones ticked, missing ones explained with the flags that go silent without them. Informational, exit 0 always; --json emits the machine-readable version. \"Why is the GPU column empty\" — one command answers"
         )
     )]
     pub doctor: bool,
@@ -662,8 +662,8 @@ pub struct Cli {
     #[arg(
         long,
         help = t(
-            "列出服务管理器当前的单元（Linux systemd / macOS launchd / Windows SCM 服务）：管理器 / 名称 / 状态 / 主 pid / 描述。Services 页（6）的 CLI 孪生。属于无目标操作；--csv / --markdown / --json 同样支持。--remote 舰队形态合并各 peer 的单元表(多主机时 HOST 列点名归属;--failed 对照各主机快照里的失败清单;--watch 刷新文本板)",
-            "List the service manager's current units (Linux systemd / macOS launchd / Windows SCM services): manager / name / state / main pid / description. The Services tab's (6) CLI twin. A no-target operation; --csv / --markdown / --json work too. Over --remote the peers' unit tables merge into one fleet board (HOST column when more than one peer answers; --failed intersects each host's own failed-unit list from the snapshot; --watch refreshes the text board)"
+            "列出服务管理器当前的单元（Linux systemd / macOS launchd / Windows SCM 服务）：管理器 / 名称 / 状态 / 主 pid / 连接数 / 内存 / CPU-time / 描述——连接数与内存·CPU 来自单元 cgroup（Linux systemd 独有，其余平台为 \"-\"）。Services 页（6）的 CLI 孪生。属于无目标操作；--csv / --markdown / --json 同样支持。--remote 舰队形态合并各 peer 的单元表（多主机时 HOST 列点名归属；CONNS 随快照点亮；--failed 对照各主机快照里的失败清单；--watch 刷新文本板）",
+            "List the service manager's current units (Linux systemd / macOS launchd / Windows SCM services): manager / name / state / main pid / connections / memory / CPU-time / description — connections and memory·CPU come from the unit cgroup (Linux systemd only, \"-\" elsewhere). The Services tab's (6) CLI twin. A no-target operation; --csv / --markdown / --json work too. Over --remote the peers' unit tables merge into one fleet board (HOST column when more than one peer answers; CONNS lights from the snapshot; --failed intersects each host's own failed-unit list; --watch refreshes the text board)"
         )
     )]
     pub services: bool,
@@ -1178,7 +1178,7 @@ pub struct Cli {
         num_args = 1..,
         help = t(
             "哨兵体检：从一个或多个 --events-log 的 JSONL 统计告警频率（shell 展开通配即一周聚合：--events-digest logs/*.jsonl）——每个哨兵响几次、平均多久恢复（fire→配对的 recovered）、最近一次何时、最后一条详情，按响的次数降序——\"哨兵装了一堆之后哪个在空转、哪个太吵该调阈值\"的元报告。机器哨兵按签名分类（load / 内存 / 服务四件套 / 新监听 / 容器边缘…），进程阈值按指标族归行。--since N 只看最近 N 秒，--count 截行，--csv / --markdown / --json 同样支持。属于无目标操作",
-            "The sentinel health check: tally the alert frequency across one or more --events-log JSONLs (shell-expand a glob for a week in one board: --events-digest logs/*.jsonl) — how many times each sentinel fired, its mean time to recovery (fire paired with the matching recovered), when it last fired and its last detail, ranked by fire count — the meta-report for \"which of my sentinels idles and which is too noisy to keep\". Machine sentinels classify by signature (load / memory / the service quartet / new listener / container edges…), per-process thresholds group by metric family. --since N limits the window, --count caps rows, --csv / --markdown / --json work too. A no-target operation"
+            "The sentinel health check: tally the alert frequency across one or more --events-log JSONLs (shell-expand a glob for a week in one board: --events-digest logs/*.jsonl) — how many times each sentinel fired, its mean time to recovery (fire paired with the matching recovered), when it last fired and its last detail, ranked by fire count — the meta-report for \"which of my sentinels idles and which is too noisy to keep\". Machine sentinels classify by signature (load / memory / the service quartet / new listener / container edges…), per-process thresholds group by metric family. --since N limits the window, --count caps rows, --csv / --markdown / --json work too; `--since 6h` slices all five boards (aggregate / user rollup / compare / sentinel replay / machine window) to the recent window — an overnight recording aggregates just the part that matters. A no-target operation"
         )
     )]
     pub events_digest: Vec<String>,
@@ -1460,7 +1460,7 @@ pub struct Cli {
         long,
         value_name = "FILE",
         help = t(
-            "把 --record 产出的样本文件（.csv 或 .jsonl）聚合成一张窗口榜：每 (pid, 程序身份) 一行——采样数 / CPU 均值与峰值 / 窗口内累计 CPU 时间（按采样间隔积分，中途退出的进程不吃亏）/ RSS 均值与峰值，回答\"这一小时里谁吃了最多的 CPU\"这种回看问题。--top cpu|mem|io 选排名指标（cpu 按累计 CPU 时间、mem 按 RSS 峰值、io 按累计搬运字节——CSV 直接带速率列（新旧列名都认），JSONL 信封的累计计数按身份差分成速率），--count 截行数，--csv / --markdown / --json 同样支持。属于无目标操作",
+            "把 --record 产出的样本文件（.csv 或 .jsonl）聚合成一张窗口榜：每 (pid, 程序身份) 一行——采样数 / CPU 均值与峰值 / 窗口内累计 CPU 时间（按采样间隔积分，中途退出的进程不吃亏）/ RSS 均值与峰值，回答\"这一小时里谁吃了最多的 CPU\"这种回看问题。--top cpu|mem|io 选排名指标（cpu 按累计 CPU 时间、mem 按 RSS 峰值、io 按累计搬运字节——CSV 直接带速率列（新旧列名都认），JSONL 信封的累计计数按身份差分成速率），--count 截行数，--csv / --markdown / --json 同样支持；`--since 6h` 把五块板（聚合 / 用户上卷 / 对比 / 哨兵回放 / 机器画像）的输入统一切到最近窗口——一夜录制只聚该聚的段。属于无目标操作",
             "Aggregate a --record sample file (.csv or .jsonl) into one window board: one row per (pid, program identity) — samples seen / CPU mean and peak / CPU-time integrated over the window (by sample spacing, so a process that exited mid-window loses nothing) / RSS mean and peak — the look-back answer to \"who ate the most CPU over the past hour\". --top cpu|mem|io picks the ranking metric (cpu by integrated CPU-time, mem by peak RSS, io by bytes moved — the CSV carries rate columns under both historical spellings, the JSONL envelope's cumulative counters diff into rates per identity), --count caps rows, --csv / --markdown / --json work too. A no-target operation"
         )
     )]

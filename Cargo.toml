@@ -1,6 +1,6 @@
 [package]
 name = "witr-rs"
-version = "1.1.2"
+version = "1.1.3"
 edition = "2021"
 description = "Why is this running? — trace processes, ports and files back to what started them (Rust, inspired by pranshuparmar/witr)"
 license = "Apache-2.0"

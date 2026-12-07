@@ -230,6 +230,7 @@ pub fn template() -> String {
     key(&mut out, "alert_exe_changed", "二进制替换哨兵开关", "binary-swap sentinel");
     key(&mut out, "alert_new_remote", "新外联哨兵开关", "new-remote-peer sentinel");
     key(&mut out, "alert_listen_change", "新监听哨兵开关", "listening-change sentinel");
+    key(&mut out, "alert_timers_stale", "systemd timer 超期分钟", "systemd timer overdue minutes");
     sec(&mut out, "泄漏三兄弟", "the leak trio");
     key(&mut out, "alert_leak", "内存增长 MB/10min", "memory growth MB/10min");
     key(&mut out, "alert_fd_leak", "fd 增长数", "fd growth");
