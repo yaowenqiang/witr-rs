@@ -258,6 +258,8 @@ struct TuiApp {
     /// newest-first to match the ring's natural order)
     event_sort: EventSort,
     event_sort_desc: bool,
+    /// The --remote bases behind the fleet Services view (empty = local)
+    fleet_bases: Vec<String>,
     /// Services tab: units from the platform service manager, enumerated
     /// on a background thread (systemctl can take a second)
     services: Vec<crate::model::Service>,
@@ -660,6 +662,10 @@ pub struct Seed {
     pub since: Option<u64>,
     /// config refresh_secs — the TUI sampling interval (None = built-in 3s)
     pub refresh_secs: Option<u64>,
+    /// --remote bases for the fleet Services view: when set, the
+    /// Services tab fetches the peers' merged unit tables (host-tagged,
+    /// conns-joined) instead of the local manager's list
+    pub fleet_bases: Vec<String>,
     /// config sort — default Processes-tab sort (pid/name/user/cpu/mem/started)
     pub sort: Option<String>,
     /// config paused — start with sampling frozen ('P' state)
@@ -804,6 +810,7 @@ impl Clone for Seed {
             watch: self.watch.clone(),
             since: self.since,
             refresh_secs: self.refresh_secs,
+            fleet_bases: self.fleet_bases.clone(),
             sort: self.sort.clone(),
             paused: self.paused,
             alert_cpu: self.alert_cpu,
@@ -917,6 +924,9 @@ impl Seed {
     /// startup, reused by the SIGHUP reload so both paths stay in step.
     /// Targets stay fixed; only knobs move.
     pub fn with_knobs(mut self, cli: &crate::cli::Cli, cfg: &crate::config::Config) -> Seed {
+        // the fleet Services view rides --remote (both TUI entries fold
+        // their knobs through here)
+        self.fleet_bases = cli.remote.clone();
         self.notify = cli.notify || cfg.notify.unwrap_or(false);
         self.refresh_secs = cfg.refresh_secs;
         self.sort = cfg.sort.clone();
@@ -1211,6 +1221,7 @@ impl TuiApp {
             group_mode: GroupMode::Off,
             group_view: Vec::new(),
             services: Vec::new(),
+            fleet_bases: seed.fleet_bases.clone(),
             services_loading: false,
             services_rx: None,
             service_search: String::new(),
@@ -2270,9 +2281,45 @@ impl TuiApp {
         }
         self.services_loading = true;
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::platform::enumerate_services());
-        });
+        if self.fleet_bases.is_empty() {
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::platform::enumerate_services());
+            });
+        } else {
+            // the fleet view: merge every peer's unit table (host-tagged
+            // when several answer, conns joined from each snapshot) —
+            // the same fold the fleet --services board runs, in the UI
+            let bases = self.fleet_bases.clone();
+            std::thread::spawn(move || {
+                let multi = bases.len() > 1;
+                let mut svcs: Vec<crate::model::Service> = Vec::new();
+                for base in &bases {
+                    let label = crate::util::display_host(base);
+                    let snapshot = crate::fetch_fleet(base);
+                    let Ok(mut table) = crate::fetch_fleet_services(base)
+                    else {
+                        continue;
+                    };
+                    if multi {
+                        for s in table.iter_mut() {
+                            s.host = Some(label.clone());
+                        }
+                    }
+                    if let Ok((_, Some(sample))) = snapshot {
+                        for s in table.iter_mut() {
+                            s.conns = sample
+                                .service_conns
+                                .iter()
+                                .find(|(u, _)| u == &s.name)
+                                .map(|(_, n)| *n);
+                        }
+                    }
+                    svcs.extend(table);
+                }
+                crate::render::sort_services(&mut svcs);
+                let _ = tx.send(svcs);
+            });
+        }
         self.services_rx = Some(rx);
     }
 
@@ -11395,6 +11442,7 @@ mod tests {
                 alert_service_cpu: None,
                 alert_service_io: None,
                 alert_listen_change: false,
+                fleet_bases: Vec::new(),
                 alert_service_conns: None,
                 alert_repeat: None,
                 alert_load: None,

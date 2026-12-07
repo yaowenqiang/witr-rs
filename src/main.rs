@@ -874,7 +874,7 @@ fn parse_system_snapshot(doc: &serde_json::Value) -> Option<FleetSample> {
 }
 
 /// One fleet host's /api/ps: the process table plus the machine snapshot.
-fn fetch_fleet(base: &str) -> Result<(Vec<Process>, Option<FleetSample>), String> {
+pub(crate) fn fetch_fleet(base: &str) -> Result<(Vec<Process>, Option<FleetSample>), String> {
     let url = format!("{}/api/ps", base.trim_end_matches('/'));
     let body = util::http_get(&url)?;
     let doc: serde_json::Value =
@@ -1847,7 +1847,9 @@ fn top_procs(
 /// One peer's /api/services table — the fleet --services merge's input.
 /// The snapshot's service_mems pairs would cover the mem column, but the
 /// full unit list (state, desc, pid) only lives on this endpoint.
-fn fetch_fleet_services(base: &str) -> Result<Vec<crate::model::Service>, String> {
+pub(crate) fn fetch_fleet_services(
+    base: &str,
+) -> Result<Vec<crate::model::Service>, String> {
     let url = format!("{}/api/services", base.trim_end_matches('/'));
     let body = util::http_get(&url)?;
     let doc: serde_json::Value =
@@ -7303,8 +7305,11 @@ fn main() {
     }
 
     // --remote: render other hosts' tables instead of the local machine's —
-    // a standalone mode like --serve (the peers run `witr-rs --serve`)
-    if !cli.remote.is_empty() {
+    // a standalone mode like --serve (the peers run `witr-rs --serve`).
+    // With -i the TUI takes over instead: its Services tab renders the
+    // fleet's merged unit table (the remote_mode services board in the
+    // interface)
+    if !cli.remote.is_empty() && !cli.interactive {
         remote_mode(&cli.remote.clone(), &cli, no_color);
         std::process::exit(0);
     }
