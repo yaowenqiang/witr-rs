@@ -213,7 +213,7 @@ Rust 实现的 [pranshuparmar/witr](https://github.com/pranshuparmar/witr)（Go�
 
 **窗口裁剪（`--agg FILE --since 6h`）**：五块聚合板（进程聚合 / 用户上卷 / 哨兵回放 / 机器画像 / 对比）的输入统一按 `--since` 切片——"只看最近一小时"、"只比这个窗口"，一夜的录制里只聚该聚的段；窗口外无样本时按名报错而不是静默空板。`--compare` 的基线文件不随 `--since` 切（两侧窗口各自独立）。
 
-**`--doctor` 探服务哨兵**：能力检查加一行 service cgroups——system.slice 下单元数、memory/cpu/io 三个计数器各自可读与否（三全则报\"完整服务哨兵三件套可武装\"，缺哪个点名哪个——armed 但计数器缺席的哨兵保持安静而非报错）。装完看门狗先 `--doctor` 一眼，配置故事在此闭环。
+**`--doctor` 探服务哨兵**：能力检查加一行 service cgroups——system.slice 下单元数、memory/cpu/io 三个计数器各自可读与否（三全则报\"完整服务哨兵三件套可武装\"，缺哪个点名哪个——armed 但计数器缺席的哨兵保持安静而非报错）。装完看门狗先 `--doctor` 一眼，配置故事在此闭环。再一行 **socket attribution**：当前非 LISTEN 连接数与经 cgroup 路径归到单元的个数（\"连接词汇武装\"/无人认领时如实报）——连接哨兵、矩阵、CONNS 列的依赖链在部署时即可验证。
 
 **起步模板（`--config-template FILE`）**：一条命令写出带注释的起步画像——全部可配置键按哨兵家族分组（46 个键），默认全部注释（取消注释即武装），一句注释说明用途。模板与解析器**锁步测试**：模板里每个键与示例值都必须过解析器零警告——加新哨兵忘了模板直接编译失败，语汇永不漂移。三步成看门狗：`--config-template /etc/witr-watchdog.toml` → 编辑取消注释 → `--install-service` 烘焙单元引用该文件。
 

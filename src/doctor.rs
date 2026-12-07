@@ -164,6 +164,31 @@ pub fn run_checks() -> Vec<DoctorCheck> {
             },
             "--alert-service-mem/-cpu/-io, Services tab MEM/CPU-time/IO/Conns, /metrics service series",
         ));
+
+        // socket attribution: the connection sentinel, the matrix and
+        // the CONNS columns all ride the pid→unit map + the socket sweep
+        let socks = crate::platform::get().list_all_sockets().unwrap_or_default();
+        let non_listen = socks.iter().filter(|s| s.state != "LISTEN").count();
+        let units = crate::platform::pid_service_map();
+        let attributed = socks
+            .iter()
+            .filter(|s| s.state != "LISTEN")
+            .filter(|s| s.pid.map(|p| units.contains_key(&p)).unwrap_or(false))
+            .count();
+        out.push(check(
+            "socket attribution",
+            non_listen > 0 && attributed > 0,
+            if non_listen == 0 {
+                "no connections outside LISTEN right now — attribution untestable this moment (try again with traffic)".into()
+            } else if attributed > 0 {
+                format!(
+                    "{non_listen} connections · {attributed} attributed to units via cgroup paths — the connection vocabulary arms"
+                )
+            } else {
+                "connections exist but none attributed (cgroup paths unreadable?) — the conns sentinels would see only the unclaimed row".into()
+            },
+            "--alert-service-conns, --services --conns-by-unit, Services tab CONNS, --sys services line, fleet act VII (the serve side)",
+        ));
     }
 
     #[cfg(target_os = "macos")]
