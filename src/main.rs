@@ -281,9 +281,30 @@ pub(crate) fn take_sighup() -> bool {
 /// Re-resolve the effective settings: the pre-apply CLI snapshot plus a
 /// fresh read of the config file — CLI flags still win over the file on
 /// reload, same as at startup.
+/// The config fold shared by startup and SIGHUP: precedence CLI >
+/// --config profile > user-global. apply_config's `.or` keeps the
+/// first-folded value, so the profile folds FIRST, the user-global
+/// fills what the profile left unset, and the as-typed CLI wins by
+/// already carrying its values. (This order is why the profile edits
+/// apply on reload: the re-fold starts from the as-typed CLI, not the
+/// merged base whose old profile values would win the `.or` forever.)
+fn fold_config_files(cli: &mut Cli, user: &config::Config, profile_text: Option<&str>) {
+    if let Some(text) = profile_text {
+        let (profile, _) = config::Config::parse(text);
+        cli.apply_config(&profile);
+    }
+    cli.apply_config(user);
+}
+
+/// SIGHUP's re-fold: start from the CLI as typed and re-read both files,
+/// so profile edits apply without a restart.
 fn reload_resolved(base: &Cli) -> Cli {
     let mut cli = base.clone();
-    cli.apply_config(&config::Config::load());
+    let profile_text = base
+        .config
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    fold_config_files(&mut cli, &config::Config::load(), profile_text.as_deref());
     cli
 }
 
@@ -436,6 +457,9 @@ After=network-online.target
 
 [Service]
 ExecStart={exe} {}
+# SIGHUP re-folds the config files (--config profile included) without
+# dropping alert latches or recordings
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 {watchdog}
@@ -5715,32 +5739,33 @@ fn main() {
     // it to tell explicit flags from config-sourced ones
     let cli_pre = cli.clone();
     let cfg = config::Config::load();
-    cli.apply_config(&cfg);
-    // the explicit profile wins over the user-global config, loses to
-    // CLI flags — same merge rule both sides (apply_config's `.or`
-    // keeps the first-folded value, so folding the profile before the
-    // snapshot keeps it winning across SIGHUP reloads too). Unlike the
-    // global file, an explicit profile is strict: unknown keys and bad
-    // types exit 4 by name, because a typo'd sentinel here silently
-    // disarms a watch
-    if let Some(path) = &cli.config {
-        let text = match std::fs::read_to_string(path) {
+    // strict profile read: unknown keys and bad types exit 4 by name,
+    // because a typo'd sentinel here silently disarms a watch (the
+    // global file keeps its forgiving warnings)
+    let profile_text = cli.config.as_deref().map(|path| {
+        match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("--config {path}: {e}");
                 std::process::exit(5);
             }
-        };
-        let (profile, errors) = config::Config::parse(&text);
+        }
+    });
+    if let Some(text) = &profile_text {
+        let (_, errors) = config::Config::parse(text);
         if !errors.is_empty() {
             for e in &errors {
-                eprintln!("--config {path}: {e}");
+                eprintln!(
+                    "--config {}: {e}",
+                    cli.config.as_deref().unwrap_or_default()
+                );
             }
             std::process::exit(4);
         }
-        cli.apply_config(&profile);
     }
-    let cli_base = cli.clone();
+    // precedence CLI > profile > user-global: the profile folds first
+    // (fold_config_files documents the `.or` mechanics)
+    fold_config_files(&mut cli, &cfg, profile_text.as_deref());
 
     // --completions: emit the shell script and exit (before anything else —
     // it must work everywhere, including without a process table)
@@ -7408,7 +7433,7 @@ fn main() {
             );
             std::process::exit(4);
         }
-        let cli_for_reload = cli_base.clone();
+        let cli_for_reload = cli_pre.clone();
         let seed = tui::Seed {
             events_log: cli.events_log.clone(),
             state_file: cli.state_file.clone(),
@@ -8563,7 +8588,7 @@ fn main() {
                 // kill -HUP: re-fold the config file under the startup
                 // flags — alert latches and recordings stay put
                 if take_sighup() {
-                    cli = reload_resolved(&cli_base);
+                    cli = reload_resolved(&cli_pre);
                     write_out(&format!(
                         "SIGHUP: reloaded config from {}",
                         config::Config::path()
@@ -10410,6 +10435,66 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
     }
 
     #[test]
+    fn sighup_reload_re_folds_the_profile_so_edits_apply() {
+        use clap::Parser as _;
+        // reload starts from the CLI as typed: a profile edit shows up,
+        // and an explicit CLI flag keeps winning over anything the files say
+        let mut base = crate::cli::Cli::parse_from([
+            "witr",
+            "--config",
+            "/tmp/witr-profile-test.toml",
+            "--alert-load",
+            "4",
+        ]);
+        let profile_v1 = crate::config::Config::parse("alert_service_cpu = 80\n").0;
+        base.apply_config(&crate::config::Config::load());
+        base.apply_config(&profile_v1);
+        std::fs::write("/tmp/witr-profile-test.toml", "alert_service_cpu = 90\nalert_net = 12\n")
+            .expect("write profile");
+        // production passes the as-typed CLI (cli_pre), not the merged
+        // base — the .or would keep the old profile values forever
+        let pre = crate::cli::Cli::parse_from([
+            "witr",
+            "--config",
+            "/tmp/witr-profile-test.toml",
+            "--alert-load",
+            "4",
+        ]);
+        let reloaded = reload_resolved(&pre);
+        // the edit applies (reload started from the as-typed CLI, not the
+        // merged base whose old values would win the .or forever)
+        assert_eq!(reloaded.alert_service_cpu, Some(90.0), "the profile edit applies");
+        assert_eq!(reloaded.alert_net, Some(12), "newly armed keys fold in");
+        // the CLI flag survives both folds
+        assert_eq!(reloaded.alert_load, Some(4.0), "CLI wins");
+        std::fs::remove_file("/tmp/witr-profile-test.toml").ok();
+    }
+
+    #[test]
+    fn config_fold_precedence_is_cli_then_profile_then_user_global() {
+        use clap::Parser as _;
+        // the documented order, actually delivered: profile beats the
+        // user-global file on a shared key; the as-typed CLI beats both
+        let pre = crate::cli::Cli::parse_from(["witr", "--alert-load", "4"]);
+        let user = crate::config::Config::parse(
+            "alert_net = 10\nalert_service_cpu = 30\nalert_load = 8\n",
+        )
+        .0;
+        let profile = "alert_net = 20\nalert_service_cpu = 90\n";
+        let mut cli = pre.clone();
+        crate::fold_config_files(&mut cli, &user, Some(profile));
+        // profile > user on the shared key
+        assert_eq!(cli.alert_net, Some(20), "profile beats user-global");
+        assert_eq!(cli.alert_service_cpu, Some(90.0));
+        // CLI wins over both
+        assert_eq!(cli.alert_load, Some(4.0), "CLI beats everything");
+        // no profile → user-global fills
+        let mut cli = pre.clone();
+        crate::fold_config_files(&mut cli, &user, None);
+        assert_eq!(cli.alert_net, Some(10), "user-global fills without a profile");
+    }
+
+    #[test]
     fn service_definitions_reference_the_profile_instead_of_config_sourced_flags() {
         use clap::Parser as _;
         // a config-sourced threshold is NOT baked: the unit references
@@ -10494,6 +10579,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         );
         let unit = systemd_unit("/usr/local/bin/witr-rs", &args);
         assert!(unit.contains("ExecStart=/usr/local/bin/witr-rs --watch 5 nginx"));
+        // systemd's reload re-folds the config files without a restart
+        assert!(unit.contains("ExecReload=/bin/kill -HUP $MAINPID"));
         assert!(unit.contains("WantedBy=default.target"));
         // the baked --watch 5 pings every 5s → WatchdogSec with headroom
         assert!(unit.contains("WatchdogSec=60"), "interval*3, 60s floor:\n{unit}");
