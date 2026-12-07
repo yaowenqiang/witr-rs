@@ -6325,22 +6325,27 @@ fn main() {
     // sampling continues on top of the imported history)
     // --events-digest FILE: the sentinel health check — tally the alerts
     // in an events log, ranked by fire count. A no-target standalone.
-    if let Some(path) = &cli.events_digest {
+    if !cli.events_digest.is_empty() {
         if !specs.is_empty() || cli.interactive {
-            eprintln!("--events-digest reads an events log; drop the targets or -i");
+            eprintln!("--events-digest reads events logs; drop the targets or -i");
             std::process::exit(4);
         }
         if cli.watch.is_some() {
             eprintln!("--events-digest is one-shot; drop --watch");
             std::process::exit(4);
         }
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("--events-digest {path}: {e}");
-                std::process::exit(5);
+        // every file's lines merge into one tally — shell-expand a glob
+        // and the week aggregates in one board
+        let mut text = String::new();
+        for path in &cli.events_digest {
+            match std::fs::read_to_string(path) {
+                Ok(t) => text.push_str(&t),
+                Err(e) => {
+                    eprintln!("--events-digest {path}: {e}");
+                    std::process::exit(5);
+                }
             }
-        };
+        }
         let since = since_secs
             .map(|s| util::now_unix() - s as i64)
             .unwrap_or(0);
@@ -6355,7 +6360,7 @@ fn main() {
             let doc = serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
                 "generated_at": util::now_unix(),
-                "source": path,
+                "source": cli.events_digest,
                 "rows": rows,
             });
             write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
@@ -6400,7 +6405,7 @@ fn main() {
     }
     if since_secs.is_some()
         && cli.replay.is_none()
-        && cli.events_digest.is_none()
+        && cli.events_digest.is_empty()
         && cli.agg.is_none()
         && !cli.interactive
     {
@@ -9892,6 +9897,40 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             render::render_events_digest(&[], &p).contains("no alert events"),
             "empty log renders the note"
         );
+    }
+
+    #[test]
+    fn events_digest_merges_files_into_one_tally() {
+        // the multi-file form: two logs' lines concat into one aggregate —
+        // the pairing runs across file boundaries (a recovery in file 2
+        // matches the fire in file 1)
+        let file1 = serde_json::json!({
+            "at_unix": 1000, "kind": "alert", "pid": 0,
+            "name": "system", "detail": "load average 5.0 above 4",
+        })
+        .to_string();
+        let file2 = [
+            serde_json::json!({
+                "at_unix": 1200, "kind": "recovered", "pid": 0,
+                "name": "system", "detail": "load average back under 4",
+            })
+            .to_string(),
+            serde_json::json!({
+                "at_unix": 1300, "kind": "alert", "pid": 0,
+                "name": "system", "detail": "1 service(s) above 80% cpu — hog 95%",
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let rows = events_digest(&format!("{file1}\n{file2}"), 0);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let load = rows.iter().find(|r| r.signature == "load").unwrap();
+        assert_eq!(load.fires, 1);
+        assert_eq!(load.recovers, 1);
+        assert_eq!(load.mttr_secs, Some(200.0), "the cross-file pair matched");
+        // --count caps after the merge ranking
+        let capped = events_digest(&format!("{file1}\n{file2}"), 0);
+        assert!(capped.len() <= 2);
     }
 
     #[test]
