@@ -2349,6 +2349,23 @@ impl TuiApp {
         else {
             return;
         };
+        // a fleet-hosted row (the --remote -i Services view) lives on
+        // another machine — probing the LOCAL manager would answer a
+        // different unit's question or invent a not-found
+        if let Some(host) = &svc.host {
+            self.page = Page::Logs;
+            self.logs_report = Some(vec![
+                format!(
+                    "unit {} lives on {host} — this session's manager probes are local",
+                    svc.name
+                ),
+                format!(
+                    "run witr-rs on {host}, or use the headless board: --remote {host} --services"
+                ),
+                "(the fleet Services table reads the peers' listings; Enter probes stay local by design)".into(),
+            ]);
+            return;
+        }
         let pid = svc.pid.or_else(|| crate::platform::service_pid_of(&svc));
         // a failed unit (or one without a visible main process) is exactly
         // the one you'd want the report for — status line, restart count,
@@ -9992,6 +10009,72 @@ mod tests {
         assert_eq!(picks.len(), 1, "{picks:?}");
         assert!(picks[0].contains("xmrig"), "{picks:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fleet_services_enter_notes_the_host_instead_of_probing_local() {
+        // a fleet-hosted row must not ask the LOCAL manager about a unit
+        // that lives on the peer
+        struct NoProbePlatform;
+        impl crate::platform::Platform for NoProbePlatform {
+            fn name(&self) -> &'static str {
+                "test"
+            }
+            fn capabilities(&self) -> crate::platform::Capabilities {
+                crate::platform::Capabilities { file_lookup: false, env: false }
+            }
+            fn list_processes(&self) -> crate::platform::PlatResult<Vec<crate::model::Process>> {
+                Ok(Vec::new())
+            }
+            fn detail(&self, brief: &crate::model::Process, _want_env: bool) -> crate::model::Process {
+                brief.clone()
+            }
+            fn port_to_sockets(&self, _port: u16) -> crate::platform::PlatResult<Vec<crate::model::Socket>> {
+                Ok(Vec::new())
+            }
+            fn list_sockets(&self) -> crate::platform::PlatResult<Vec<crate::model::Socket>> {
+                Ok(Vec::new())
+            }
+            fn file_to_pids(&self, _path: &str) -> crate::platform::PlatResult<Vec<i32>> {
+                Ok(Vec::new())
+            }
+            fn container_of(&self, _pid: i32) -> Option<crate::model::Source> {
+                None
+            }
+            fn service_source(&self, _procs: &[crate::model::Process]) -> Option<crate::model::Source> {
+                None
+            }
+            fn unit_report(&self, _unit: &str) -> Option<crate::platform::UnitReport> {
+                panic!("local manager probed for a fleet-hosted unit");
+            }
+        }
+        let mut app = TuiApp::new(Box::new(NoProbePlatform), Seed::default());
+        app.tab = Tab::Services;
+        app.service_view = vec![0];
+        app.services = vec![crate::model::Service {
+            manager: "systemd".into(),
+            name: "nginx.service".into(),
+            state: "failed".into(),
+            desc: "web".into(),
+            pid: None,
+            mem_current: None,
+            cpu_time_us: None,
+            host: Some("edge-1:9100".into()),
+            conns: None,
+            io_by_device: None,
+        }];
+        app.table_state.select(Some(0));
+        app.open_service_detail();
+        assert_eq!(app.page, Page::Logs, "the fleet row opens the report page");
+        let report = app.logs_report.as_ref().expect("report block set");
+        assert!(
+            report.iter().any(|l| l.contains("lives on edge-1:9100")),
+            "{report:?}"
+        );
+        assert!(
+            report.iter().any(|l| l.contains("--remote edge-1:9100 --services")),
+            "{report:?}"
+        );
     }
 
     #[test]
