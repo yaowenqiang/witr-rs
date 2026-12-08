@@ -267,7 +267,7 @@ struct TuiApp {
     services_rx: Option<std::sync::mpsc::Receiver<Vec<crate::model::Service>>>,
     service_search: String,
     service_view: Vec<usize>,
-    /// Services-tab sort column ('n/m/s/p') + direction
+    /// Services-tab sort column ('n/m/s/p/e/c') + direction
     service_sort: Option<ServiceSort>,
     service_sort_desc: bool,
     /// Logs page ('l'): what we asked for, the fetched lines, scroll offset,
@@ -612,13 +612,19 @@ enum EventSort {
     Process,
 }
 
-/// Services-tab sort columns — keys n/m/s/p.
+/// Services-tab sort columns — keys n/m/s/p/e/c (e:mem, c:conns).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ServiceSort {
     Name,
     Manager,
     State,
     Pid,
+    /// cgroup memory (the Services tab's MEM column; fleet rows carry
+    /// the peer's reading) — "which unit eats the box", ranked in place
+    Mem,
+    /// the CONNS column's count — the fleet view's "who holds the most
+    /// connections", ranked in the interface instead of a csv sort
+    Conns,
 }
 
 const DEBOUNCE: Duration = Duration::from_millis(500);
@@ -3492,7 +3498,7 @@ impl TuiApp {
     }
 
     /// Apply the Services-tab filter (name / manager / state / description
-    /// / pid) + sort ('n/m/s/p'), keeping the selection in range.
+    /// / pid) + sort ('n/m/s/p/e/c'), keeping the selection in range.
     fn rebuild_service_view(&mut self) {
         let needle = self.service_search.to_lowercase();
         let mut view = filter_services(&self.services, &needle);
@@ -3505,6 +3511,16 @@ impl TuiApp {
                     ServiceSort::Manager => ss[a].manager.cmp(&ss[b].manager),
                     ServiceSort::State => ss[a].state.cmp(&ss[b].state),
                     ServiceSort::Pid => ss[a].pid.cmp(&ss[b].pid),
+                    // numeric columns: biggest first by default (the
+                    // ranking question, not the alphabetical one)
+                    ServiceSort::Mem => ss[b]
+                        .mem_current
+                        .cmp(&ss[a].mem_current)
+                        .then_with(|| ss[a].name.cmp(&ss[b].name)),
+                    ServiceSort::Conns => ss[b]
+                        .conns
+                        .cmp(&ss[a].conns)
+                        .then_with(|| ss[a].name.cmp(&ss[b].name)),
                 };
                 if desc { ord.reverse() } else { ord }
             });
@@ -6221,6 +6237,8 @@ fn services_table(app: &mut TuiApp, area: ratatui::prelude::Rect, f: &mut Frame<
         ("m", "Manager", ServiceSort::Manager),
         ("s", "State", ServiceSort::State),
         ("p", "PID", ServiceSort::Pid),
+        ("e", "Mem", ServiceSort::Mem),
+        ("c", "Conns", ServiceSort::Conns),
     ];
     let mut header: Vec<Cell> = cols
         .iter()
@@ -8679,12 +8697,14 @@ fn on_key(app: &mut TuiApp, key: KeyCode) -> bool {
         KeyCode::Char(c)
             if app.tab == Tab::Services
                 && app.focus == Focus::Table
-                && matches!(c.to_ascii_lowercase(), 'n' | 'm' | 's' | 'p') =>
+                && matches!(c.to_ascii_lowercase(), 'n' | 'm' | 's' | 'p' | 'e' | 'c') =>
         {
             let col = match c.to_ascii_lowercase() {
                 'n' => ServiceSort::Name,
                 'm' => ServiceSort::Manager,
                 's' => ServiceSort::State,
+                'e' => ServiceSort::Mem,
+                'c' => ServiceSort::Conns,
                 _ => ServiceSort::Pid,
             };
             if app.service_sort == Some(col) {
@@ -10009,6 +10029,54 @@ mod tests {
         assert_eq!(picks.len(), 1, "{picks:?}");
         assert!(picks[0].contains("xmrig"), "{picks:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn services_conns_sort_ranks_the_connected_units_first() {
+        let mk = |name: &str, conns: Option<u64>| crate::model::Service {
+            manager: "systemd".into(),
+            name: name.into(),
+            state: "active/running".into(),
+            desc: String::new(),
+            pid: None,
+            mem_current: None,
+            cpu_time_us: None,
+            host: None,
+            conns,
+            io_by_device: None,
+        };
+        let mut app = TuiApp::new(crate::platform::get(), Seed::default());
+        app.tab = Tab::Services;
+        app.services = vec![
+            mk("quiet.service", None),
+            mk("chatty.service", Some(240)),
+            mk("mid.service", Some(12)),
+            mk("zero.service", Some(0)),
+        ];
+        app.service_search.clear();
+        app.service_sort = Some(ServiceSort::Conns);
+        app.service_sort_desc = false;
+        app.rebuild_service_view();
+        let ranked: Vec<&str> = app
+            .service_view
+            .iter()
+            .map(|&i| app.services[i].name.as_str())
+            .collect();
+        assert_eq!(
+            ranked,
+            vec!["chatty.service", "mid.service", "zero.service", "quiet.service"],
+            "biggest holder first; unknown (None) last: {ranked:?}"
+        );
+        // mem sort follows the same biggest-first default
+        app.services[1].mem_current = Some(9 * 1024 * 1024);
+        app.service_sort = Some(ServiceSort::Mem);
+        app.rebuild_service_view();
+        let ranked: Vec<&str> = app
+            .service_view
+            .iter()
+            .map(|&i| app.services[i].name.as_str())
+            .collect();
+        assert_eq!(ranked[0], "chatty.service", "mem values rank by their own column: {ranked:?}");
     }
 
     #[test]
