@@ -268,6 +268,10 @@ struct TuiApp {
     service_search: String,
     service_view: Vec<usize>,
     /// Services-tab sort column ('n/m/s/p/e/c') + direction
+    /// 'f' toggles the failed-only filter (the CLI --failed twin — the
+    /// fleet view's unit states carry the peers' readings, so the same
+    /// word filters both)
+    services_failed_only: bool,
     service_sort: Option<ServiceSort>,
     service_sort_desc: bool,
     /// Logs page ('l'): what we asked for, the fetched lines, scroll offset,
@@ -1232,6 +1236,7 @@ impl TuiApp {
             services_rx: None,
             service_search: String::new(),
             service_view: Vec::new(),
+            services_failed_only: false,
             service_sort: None,
             service_sort_desc: false,
             summary: None,
@@ -3502,6 +3507,9 @@ impl TuiApp {
     fn rebuild_service_view(&mut self) {
         let needle = self.service_search.to_lowercase();
         let mut view = filter_services(&self.services, &needle);
+        if self.services_failed_only {
+            view.retain(|&i| self.services[i].state.contains("failed"));
+        }
         if let Some(col) = self.service_sort {
             let desc = self.service_sort_desc;
             let ss = &self.services;
@@ -7480,7 +7488,7 @@ fn ui(app: &mut TuiApp, f: &mut Frame<'_>) {
             total
         ),
         Tab::Services => format!(
-            "Total: {} | Enter: Open Process | n/m/s/p: Sort | /: Search | j-k/g-G: Move | h-l: Tab | r: Refresh | q: Quit",
+            "Total: {} | Enter: Open Process | n/m/s/p/e/c: Sort | f: Failed-only | /: Search | j-k/g-G: Move | h-l: Tab | r: Refresh | q: Quit",
             total
         ),
     };
@@ -8692,6 +8700,13 @@ fn on_key(app: &mut TuiApp, key: KeyCode) -> bool {
                 app.container_sort_desc = false;
             }
             app.rebuild_container_view();
+        }
+        // ---- Services tab: 'f' flips the failed-only filter ----
+        KeyCode::Char('f')
+            if app.tab == Tab::Services && app.focus == Focus::Table =>
+        {
+            app.services_failed_only = !app.services_failed_only;
+            app.rebuild_service_view();
         }
         // ---- Services tab: n/m/s/p sort ----
         KeyCode::Char(c)
@@ -10029,6 +10044,42 @@ mod tests {
         assert_eq!(picks.len(), 1, "{picks:?}");
         assert!(picks[0].contains("xmrig"), "{picks:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn services_failed_only_filter_flips_and_rebuilds() {
+        let mk = |name: &str, state: &str| crate::model::Service {
+            manager: "systemd".into(),
+            name: name.into(),
+            state: state.into(),
+            desc: String::new(),
+            pid: None,
+            mem_current: None,
+            cpu_time_us: None,
+            host: None,
+            conns: None,
+            io_by_device: None,
+        };
+        let mut app = TuiApp::new(crate::platform::get(), Seed::default());
+        app.tab = Tab::Services;
+        app.services = vec![
+            mk("ok.service", "active/running"),
+            mk("dead.service", "failed"),
+            mk("fleet-dead.service", "failed"),
+        ];
+        app.service_search.clear();
+        app.services_failed_only = true;
+        app.rebuild_service_view();
+        let names: Vec<&str> = app
+            .service_view
+            .iter()
+            .map(|&i| app.services[i].name.as_str())
+            .collect();
+        assert_eq!(names, vec!["dead.service", "fleet-dead.service"], "{names:?}");
+        // flip back → the whole table returns
+        app.services_failed_only = false;
+        app.rebuild_service_view();
+        assert_eq!(app.service_view.len(), 3);
     }
 
     #[test]
