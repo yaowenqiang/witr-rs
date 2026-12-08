@@ -68,6 +68,12 @@ jobs:
       - name: Clippy (zero warnings)
         run: cargo clippy --all-targets -- -D warnings
 
+      # vocabulary lockstep: every sentinel's flag, config key, template
+      # line and TUI/watch reach must move together — the same checks the
+      # 1.1.3 doc audit ran by hand, as a gate
+      - name: Vocabulary audit
+        run: python3 tools/audit.py
+
       # type-check the platform modules for the other hosts (no linking)
       - name: Cross-target checks
         run: |
