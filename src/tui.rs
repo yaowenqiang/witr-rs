@@ -4871,6 +4871,15 @@ fn filter_services(services: &[crate::model::Service], needle: &str) -> Vec<usiz
                 || s.state.to_lowercase().contains(needle)
                 || s.desc.to_lowercase().contains(needle)
                 || s.pid.is_some_and(|p| p.to_string().contains(needle))
+                // the fleet view's HOST column and CONNS counts are
+                // first-class filter targets (which peer, how busy)
+                || s.host
+                    .as_deref()
+                    .map(|h| h.to_lowercase().contains(needle))
+                    .unwrap_or(false)
+                || s.conns
+                    .map(|n| n.to_string().contains(needle))
+                    .unwrap_or(false)
         })
         .map(|(i, _)| i)
         .collect()
@@ -10044,6 +10053,36 @@ mod tests {
         assert_eq!(picks.len(), 1, "{picks:?}");
         assert!(picks[0].contains("xmrig"), "{picks:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn services_filter_reaches_host_and_conns() {
+        let mk = |name: &str, host: Option<&str>, conns: Option<u64>| crate::model::Service {
+            manager: "systemd".into(),
+            name: name.into(),
+            state: "active/running".into(),
+            desc: String::new(),
+            pid: None,
+            mem_current: None,
+            cpu_time_us: None,
+            host: host.map(|h| h.into()),
+            conns,
+            io_by_device: None,
+        };
+        let services = vec![
+            mk("web.service", Some("edge-1:9100"), Some(240)),
+            mk("db.service", Some("core-1:9100"), Some(3)),
+            mk("local.service", None, None),
+        ];
+        // the HOST column filters ("which peer")
+        let view = filter_services(&services, &"edge-1".to_lowercase());
+        assert_eq!(view, vec![0]);
+        // the CONNS count filters ("how busy")
+        let view = filter_services(&services, "240");
+        assert_eq!(view, vec![0]);
+        // pid strings still work alongside
+        let view = filter_services(&services, "3");
+        assert_eq!(view, vec![1], "db's conns=3 matches");
     }
 
     #[test]
