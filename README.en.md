@@ -2,6 +2,8 @@
 
 English | [简体中文](README.md)
 
+[Maintainer operations runbook](docs/OPERATIONS.md) — disk-full recovery, CI diagnosis, release-failure recovery and the local verification discipline.
+
 **v1.0.0** — twenty-five 0.x releases got here: process/port/file/socket tracing, the seven-page interactive TUI, **the full service profile** (memory / CPU-time / disk IO / connection matrix as four column dimensions, three sentinels, the cockpit's trio line), **the security trio** (binary swap / new remote peer / new listening port), **the recording look-back boards** (aggregate / user rollup / two-window compare / sentinel replay / machine window, sliced by --since), **six fleet acts** (snapshot peer-speaks: memory/CPU/IO/failed units/listener set/service cumulative readings judged per host), thirty-plus --alert-* sentinels, the zero-JS dashboard, the full Prometheus vocabulary (/metrics + 7 JSON endpoints + an SSE event stream), and the configuration trio (--config-template → --config → --install-service referencing the profile). **The 1.0 stability promise**: schema_version envelopes and witr_* metric names stay backward-compatible; existing flag semantics stop changing — new capability only adds flags; table output stays script-parseable (new columns append at the tail).
 
 **Why is this running?** — given a process name, PID, port or file, trace back who started it and how.

@@ -1,0 +1,92 @@
+# Maintainer operations runbook
+
+Lessons from developing and releasing on a memory-capped (1GB RAM,
+2-core, perpetually ~full disk) box with no repo-admin GitHub access.
+Everything here has been needed at least once.
+
+## Local verification discipline
+
+Before every push, in this order:
+
+```bash
+cargo test                                    # debug only — see below
+cargo clippy --all-targets -- -D warnings     # the CI gate, locally first
+cargo check --target x86_64-pc-windows-msvc   # platform modules type-check
+cargo check --target x86_64-unknown-linux-musl
+python3 tools/audit.py                        # vocabulary lockstep gate
+```
+
+- `profile.release` carries fat LTO — a release-mode `cargo test` link
+  OOM-kills rustc on a 1GB box. Debug assertions are identical; the
+  release workflow builds the real fat-LTO artifacts on tags.
+- The two cross-target `cargo check`s keep all three platform modules
+  type-validating from one host (the reason they carry explicit
+  non-native stubs).
+
+## Disk-full recovery (in this order)
+
+The failure mode is total: at 0 bytes free, even the dev tooling's
+temp files fail to open, so shells wedge too. Recover before it gets
+there (`df -h /` after every build-heavy round):
+
+```bash
+rm -rf target/debug/incremental              # the biggest consumer, GBs
+rm -f target/debug/deps/witr_rs-*            # stale build artifacts
+journalctl --vacuum-size=100M                # system journal trim
+```
+
+## CI failure diagnosis without repo-admin access
+
+- `gh` is not installed here; job logs, artifacts and run-rerun all
+  need admin (403).
+- **Check-run annotations are anonymously readable**:
+  `GET /repos/{owner}/{repo}/check-runs/{id}/annotations`. The ci.yml
+  "Failure diagnostics" step exists precisely for this — a failing
+  test's name lands there as an annotation. The test log itself is
+  uploaded as an artifact, but downloading needs the same admin rights.
+
+## Release workflow failure modes
+
+`release.yml` triggers on `v*` tags: six target builds, then a publish
+job. Two failure shapes have occurred:
+
+1. **Publish-step failure** (softprops/action-gh-release, transient):
+   all six builds green, no partial release created. Re-run isn't
+   available without admin — delete and re-push the tag to rerun the
+   whole workflow:
+   ```bash
+   git push origin :refs/tags/v1.1.1 && git push origin v1.1.1
+   ```
+   Safe when the tag is unchanged and no release references it. A plain
+   tag-push transient failure ("failed to push some refs") just retries.
+2. **macOS runner cancellations** (x86_64/aarch64-apple-darwin builds
+   cancelled mid-run): publish is skipped, release fails. Same
+   delete-and-re-push recovery.
+
+After any rerun, verify from the releases API (not the runs list):
+
+```bash
+curl -s https://api.github.com/repos/{owner}/{repo}/releases/tags/vX.Y.Z \
+  | python3 -c "import json,sys; r=json.load(sys.stdin); print(len(r['assets']))"
+```
+
+Six assets: two darwin tarballs, two musl tarballs, the msvc zip, and
+`sha256sums.txt`. The `releases?per_page=1` list can lag or misorder —
+query the tag directly.
+
+## The vocabulary audit gate
+
+`tools/audit.py` runs in CI after clippy and fails the build when a
+sentinel's flag, config key, template line and TUI/watch reach drift
+apart. It caught its first drift (a config key missing from the
+starter template) the day after it was written. Run it locally before
+every push; when it fails, the finding names the exact missing piece.
+
+## Version discipline
+
+Bump `Cargo.toml` **in the feature commit** (three releases once shipped
+with the commit message ahead of the version, needing carry commits).
+Precedence now: CI green on main → tag → release. Semver since 1.0:
+new capability bumps minor, fixes bump patch; `schema_version`
+envelopes and `witr_*` metric names are backward-compatible; table
+output only appends columns at the tail.
