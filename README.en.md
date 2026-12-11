@@ -4,6 +4,8 @@ English | [简体中文](README.md)
 
 [Maintainer operations runbook](docs/OPERATIONS.md) — disk-full recovery, CI diagnosis, release-failure recovery and the local verification discipline.
 
+**1.3.1 advisory scan**: `tools/osv-scan.py` queries the OSV database (where RustSec lands) per locked package (217 of them, zero deps beyond stdlib); the CI step is permanent — a hit fails the build until the crate bumps (negative-tested with chrono 0.4.19's two known advisories, so the scanner demonstrably shouts). Currently clean.
+
 **1.3.0 dependency stack**: the windows crate 0.58 → 0.62 (the one adaptation: the Restart Manager session flags parameter became `Option<u32>` — `None` is the same semantics); the declared majors are all modernized now — see also 1.2.0's ratatui 0.30 / crossterm 0.29.
 **1.2.0 dependency stack**: ratatui 0.29 → 0.30 (a zero-change migration) with crossterm 0.28 → 0.29 in step — eliminating the duplicated terminal-stack version in the tree (two raw-mode implementations over one terminal is a fragile shape).
 

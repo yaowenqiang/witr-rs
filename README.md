@@ -4,6 +4,8 @@
 
 [维护者运维手册](docs/OPERATIONS.md)——磁盘满恢复、CI 诊断、发布失败恢复与本地验证纪律。
 
+**1.3.1 安全通告扫描**:`tools/osv-scan.py` 用 OSV 数据库(RustSec 落地处)逐锁文件包查询(217 包,零 stdlib 外依赖);CI 步骤常驻——命中即红直到 crate 升级(负测试用 chrono 0.4.19 的两条已知通告验证过扫描器真会喊)。当前全清。
+
 **1.3.0 依赖栈升级**:windows crate 0.58 → 0.62(唯一适配:Restart Manager 会话旗标入参从裸 `0` 变 `Option<u32>`——`None` 等价语义)——声明 major 至此全部现代化;另见 1.2.0 的 ratatui 0.30 / crossterm 0.29。
 **1.2.0 依赖栈升级**:ratatui 0.29 → 0.30(0 改动迁移),crossterm 0.28 → 0.29 同步(消除树中双终幕库版本——同终端两份 raw-mode 实现是脆弱形态)。
 

@@ -74,6 +74,11 @@ jobs:
       - name: Vocabulary audit
         run: python3 tools/audit.py
 
+      # RustSec advisories via the OSV database (one POST per locked
+      # crate) — a hit fails the build until the crate bumps
+      - name: Advisory scan
+        run: python3 tools/osv-scan.py
+
       # type-check the platform modules for the other hosts (no linking)
       - name: Cross-target checks
         run: |
