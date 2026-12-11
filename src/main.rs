@@ -4649,6 +4649,26 @@ pub(crate) struct DigestRow {
     pub(crate) last_detail: Option<String>,
 }
 
+/// Expand one --events-digest argument: literal paths pass through; a
+/// pattern (`*`/`?`) expands in-tool because Windows cmd never does it
+/// for you (a quoted glob reaches the binary unexpanded). No matches →
+/// an error naming the pattern.
+pub(crate) fn expand_digest_pattern(pattern: &str) -> Result<Vec<String>, String> {
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return Ok(vec![pattern.to_string()]);
+    }
+    let mut matched = Vec::new();
+    if let Ok(entries) = glob::glob(pattern) {
+        for entry in entries.flatten() {
+            matched.push(entry.display().to_string());
+        }
+    }
+    if matched.is_empty() {
+        return Err(format!("no files match {pattern}"));
+    }
+    Ok(matched)
+}
+
 /// Fold an events-log's text into per-sentinel tallies, ranked by fire
 /// count. `since` (unix secs) limits the window; 0 keeps everything.
 /// Fleet events carry a `host` field and group per (host, signature).
@@ -6362,9 +6382,21 @@ fn main() {
             std::process::exit(4);
         }
         // every file's lines merge into one tally — shell-expand a glob
-        // and the week aggregates in one board
+        // and the week aggregates in one board. Windows cmd never
+        // expands, so a quoted "logs/*.jsonl" expands in-tool (the
+        // existing glob crate); a literal path reads as-is
+        let mut paths: Vec<String> = Vec::new();
+        for pattern in &cli.events_digest {
+            match expand_digest_pattern(pattern) {
+                Ok(mut ps) => paths.append(&mut ps),
+                Err(e) => {
+                    eprintln!("--events-digest {pattern}: {e}");
+                    std::process::exit(5);
+                }
+            }
+        }
         let mut text = String::new();
-        for path in &cli.events_digest {
+        for path in &paths {
             match std::fs::read_to_string(path) {
                 Ok(t) => text.push_str(&t),
                 Err(e) => {
@@ -9927,6 +9959,27 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             render::render_events_digest(&[], &p).contains("no alert events"),
             "empty log renders the note"
         );
+    }
+
+    #[test]
+    fn digest_pattern_expands_globs_and_passes_literals() {
+        // literal paths pass through untouched (even with no filesystem)
+        assert_eq!(
+            expand_digest_pattern("/tmp/one.jsonl").unwrap(),
+            vec!["/tmp/one.jsonl".to_string()]
+        );
+        // a pattern expands in sorted order — Windows cmd never does it
+        std::fs::create_dir_all("/tmp/wglob").unwrap();
+        std::fs::write("/tmp/wglob/b.jsonl", "{}").unwrap();
+        std::fs::write("/tmp/wglob/a.jsonl", "{}").unwrap();
+        std::fs::write("/tmp/wglob/c.txt", "{}").unwrap();
+        let got = expand_digest_pattern("/tmp/wglob/*.jsonl").unwrap();
+        assert_eq!(got, vec!["/tmp/wglob/a.jsonl", "/tmp/wglob/b.jsonl"]);
+        // a question mark matches one character
+        let got = expand_digest_pattern("/tmp/wglob/?.jsonl").unwrap();
+        assert_eq!(got.len(), 2);
+        // no matches → the error names the pattern
+        assert!(expand_digest_pattern("/tmp/wglob/*.nope").is_err());
     }
 
     #[test]
