@@ -42,7 +42,7 @@ ALERT_FIELD_RE = re.compile(r"\n    pub (alert_[a-z_0-9]+):")
 ARM_RE = re.compile(r'"(alert_[a-z_0-9]+)" =>')
 FOLD_RE = re.compile(r"cfg\.(alert_[a-z_0-9]+)")
 TMPL_KEY_RE = re.compile(r'key\(&mut out, "(alert_[a-z_0-9]+)"')
-FLAG_RE = re.compile(r'long = "(alert-[a-z-]+)"')
+FLAG_RE = re.compile(r'long = "([a-z][a-z-]+)"')
 
 
 def audit_dead_flags():
@@ -75,7 +75,11 @@ def audit_config_vocabulary():
 
 
 def audit_sentinel_reach():
-    flags = sorted(set(FLAG_RE.findall(CLI)))
+    # scoped to the sentinel family — their help promises "TUI 和
+    # --watch", and the promise is the check. Standalone modes
+    # (--install-service, --completions, …) legitimately never touch the
+    # TUI.
+    flags = sorted(f for f in set(FLAG_RE.findall(CLI)) if f.startswith("alert-"))
     tui = (ROOT / "src" / "tui.rs").read_text(encoding="utf-8")
     mainrs = (ROOT / "src" / "main.rs").read_text(encoding="utf-8")
     for f in flags:
@@ -88,10 +92,51 @@ def audit_sentinel_reach():
                 )
 
 
+BUILTIN_FLAGS = {"help", "version"}
+QUOTE_MARKS = ("'", '"')
+
+
+def bare_long_fields() -> set[str]:
+    """Fields declared with the bare `#[arg(long, ...)]` derive their
+    long name from the field's kebab-case. The attribute spans help
+    strings full of brackets, so find the attribute START and take the
+    next `pub <field>:` after it (clap derive puts the field directly
+    beneath its attribute)."""
+    out = set()
+    # two declaration shapes carry the bare `long`: first in the attr
+    # (`#[arg(long, ...]`) and after a short (`#[arg(short = 'j', long,
+    # ...]`)
+    for m in re.finditer(r"#\[arg\((?:\s*long,|[^)]*?\blong\b[^)]*?),", CLI):
+        f = re.search(r"pub ([a-z_0-9]+):", CLI[m.end(): m.end() + 3000])
+        if f:
+            out.add(f.group(1).replace("_", "-"))
+    return out
+
+
+def audit_readme_examples():
+    """Every --flag in the READMEs' example boards must exist."""
+    known = set(FLAG_RE.findall(CLI))
+    known |= bare_long_fields()
+    known |= BUILTIN_FLAGS
+    for name in ["README.md", "README.en.md"]:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        examples = re.findall(r"^witr-rs ([^\n#]*)#", text, re.M)
+        unknown = set()
+        for ex in examples:
+            for q in QUOTE_MARKS:  # quoted commands carry foreign flags
+                ex = re.sub(re.escape(q) + "[^" + re.escape(q) + "]*" + re.escape(q), "''", ex)
+            for tok in re.findall(r"--([a-z][a-z-]+)", ex):
+                if tok not in known:
+                    unknown.add(tok)
+        for tok in sorted(unknown):
+            findings.append(f"readme examples: {name} uses --{tok}, which doesn't exist")
+
+
 def main():
     audit_dead_flags()
     audit_config_vocabulary()
     audit_sentinel_reach()
+    audit_readme_examples()
     if findings:
         print(f"{len(findings)} drift finding(s):")
         for f in findings:

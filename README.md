@@ -222,6 +222,8 @@ Rust 实现的 [pranshuparmar/witr](https://github.com/pranshuparmar/witr)（Go�
 
 **窗口裁剪（`--agg FILE --since 6h`）**：五块聚合板（进程聚合 / 用户上卷 / 哨兵回放 / 机器画像 / 对比）的输入统一按 `--since` 切片——"只看最近一小时"、"只比这个窗口"，一夜的录制里只聚该聚的段；窗口外无样本时按名报错而不是静默空板。`--compare` 的基线文件不随 `--since` 切（两侧窗口各自独立）。
 
+**示例审计门**:`tools/audit.py` 第四查——两份 README 示例板里的每个 `--旗标` 必须真实存在(引号内命令串剥除、裸 `long` 派生名收集、clap 内建白名单),三条负测试各验一类。
+
 **`--doctor` 探服务哨兵**：能力检查加一行 service cgroups——system.slice 下单元数、memory/cpu/io 三个计数器各自可读与否（三全则报\"完整服务哨兵三件套可武装\"，缺哪个点名哪个——armed 但计数器缺席的哨兵保持安静而非报错）。装完看门狗先 `--doctor` 一眼，配置故事在此闭环。再一行 **socket attribution**：当前非 LISTEN 连接数与经 cgroup 路径归到单元的个数（\"连接词汇武装\"/无人认领时如实报）——连接哨兵、矩阵、CONNS 列的依赖链在部署时即可验证。
 
 **起步模板（`--config-template FILE`）**：一条命令写出带注释的起步画像——全部可配置键按哨兵家族分组（46 个键），默认全部注释（取消注释即武装），一句注释说明用途。模板与解析器**锁步测试**：模板里每个键与示例值都必须过解析器零警告——加新哨兵忘了模板直接编译失败，语汇永不漂移。三步成看门狗：`--config-template /etc/witr-watchdog.toml` → 编辑取消注释 → `--install-service` 烘焙单元引用该文件。
@@ -432,6 +434,17 @@ witr-rs --top cpu --csv       # CPU 榜单直接出 CSV（--markdown 同理）
 witr-rs --by-name             # 按 (名字, 用户) 聚合整表：N / ΣCPU / ΣRSS / ΣCPUTIME（--csv/--markdown/--json 同源）
 witr-rs --by-name --watch 5   # 聚合视图常驻刷新
 witr-rs nginx --pids-only     # 只打印匹配 pid（管道喂 xargs kill；无匹配退出码 2）
+witr-rs --record rec.csv --watch 5 --alert-load 4 --alert-service-mem 512  # 录制:逐拍样本落盘(看门狗与录制同跑)
+witr-rs --agg rec.csv                 # 回看榜:这一小时谁吃了最多的 CPU(采样数/均值峰值/累计 CPU 时间/内存/IO)
+witr-rs --agg rec.csv --by-user       # 按用户上卷:该用户同一时刻的驻留足迹与全员积分
+witr-rs --agg this-week.csv --compare last-week.csv  # 两窗对比:NEW/GONE 逐身份差分,|Δ| 降序
+witr-rs --agg rec.csv --check --alert-load 4 --alert-service-cpu 80  # 哨兵回放:把阈值放到历史数据上,逐窗口报
+witr-rs --agg rec.csv --sys           # 机器窗口画像:cpu/内存/负载均值峰值、网络搬运总量、水位计数
+witr-rs --events-digest logs/*.jsonl --since 168h  # 哨兵体检:一周日志的告警频率/MTTR/还在开着几条
+witr-rs --config-template /etc/witr-watchdog.toml  # 看门狗三步之一:起步画像(全部键带注释)
+witr-rs --config /etc/witr-watchdog.toml --install-service  # 三步之三:单元引用画像,改文件+reload 即重调
+witr-rs --services --conns-by-unit    # 服务×连接矩阵:哪个单元握最多连接、在和谁说话
+witr-rs --doctor                      # 能力自检含服务 cgroup 三计数器与 socket 归因
 witr-rs --port 8080 --wait    # 阻塞等目标出现（--wait gone 等消失；--timeout N 超时退出码 124）
 witr-rs --pid 1234 --wait gone --timeout 60 # 等旧进程退干净（部署脚本原语）
 witr-rs --ports --watch 2     # LISTEN 端口表常驻刷新（--times N 上界）

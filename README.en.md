@@ -226,6 +226,8 @@ Details of the selected process refresh 500ms after the cursor stops moving (deb
 
 **The window slice (`--agg FILE --since 6h`)**: all five aggregation boards (process rollup / user rollup / sentinel replay / machine window / compare) slice their input by `--since` the same way — "only the last hour", "only this window": a whole night's recording aggregates just the part that matters; an empty slice errors by name instead of rendering a silent empty board. The `--compare` base file doesn't slice (the two windows stay independent)
 
+**The example audit gate**: tools/audit.py's fourth check — every `--flag` in both READMEs' example boards must exist (quoted command strings stripped, bare-long derived names collected, clap builtins whitelisted); three negative tests each cover one class.
+
 **`--doctor` probes the service sentinels**: the capability check gains a service cgroups line - the unit count under system.slice and whether each of the three counters (memory/cpu/io) reads (all three report "the full service sentinel trio arms", a missing counter is named - an armed sentinel whose counter is absent stays quiet rather than erroring). Run `--doctor` once after installing the watchdog and the configuration story closes its loop. A second line, **socket attribution**: the current non-LISTEN connection count and how many attributed to units through cgroup paths ("the connection vocabulary arms", honestly reported when nothing claims) — the dependency chain behind the conns sentinel, the matrix and the CONNS columns verifies at deploy time
 
 **The starter template (`--config-template FILE`)**: one command writes the commented starter profile - every configurable key grouped by sentinel family (46 keys), all commented out by default (uncomment to arm), a one-line comment explaining each. The template and the parser are **lockstep-tested**: every key and example value in the template must parse with zero warnings - adding a sentinel without updating the template fails the build, so the vocabulary never drifts. Three steps to a watchdog: `--config-template /etc/witr-watchdog.toml` - edit and uncomment - `--install-service` bakes a unit referencing the file.
@@ -406,6 +408,17 @@ witr-rs --timers              # systemd timers patrol: next/last trigger, elapse
 witr-rs --watch 30 --alert-timers-stale 2  # timer-staleness sentinel: a per-minute timer going 3 hours without running = a 16× miss (worst offender named)
 witr-rs --timers              # systemd timers patrol: next/last trigger, elapsed, activated service (never-fired flagged yellow)
 witr-rs --doctor              # environment self-check: what works, what's missing and why, what goes silent (exit 0 always): new identities/ports/failed services named line by line (exit 1 on drift)
+witr-rs --record rec.csv --watch 5 --alert-load 4 --alert-service-mem 512  # record: per-tick samples land while the watchdog runs
+witr-rs --agg rec.csv                 # look back: who ate the most CPU this hour (samples, avg/peak, CPU-time, RSS, IO)
+witr-rs --agg rec.csv --by-user       # roll up by owner: simultaneous footprint and everyone's integral
+witr-rs --agg this-week.csv --compare last-week.csv  # two windows: NEW/GONE identity diffs ranked by |delta|
+witr-rs --agg rec.csv --check --alert-load 4 --alert-service-cpu 80  # sentinel replay: the thresholds over history, window by window
+witr-rs --agg rec.csv --sys           # machine window: cpu/mem/load means and peaks, network bytes moved, waterlines
+witr-rs --events-digest logs/*.jsonl --since 168h  # sentinel health: a week's fire counts / MTTR / still-open
+witr-rs --config-template /etc/witr-watchdog.toml  # watchdog step one: the starter profile (every key, commented)
+witr-rs --config /etc/witr-watchdog.toml --install-service  # step three: the unit references the profile — edit + reload retunes
+witr-rs --services --conns-by-unit    # services×connections matrix: who holds connections, talking to whom
+witr-rs --doctor                      # capability self-check incl. service cgroup counters and socket attribution
 witr-rs --services            # the service manager's units (systemd/launchd/SCM; running ones first)
 witr-rs -u nginx.service --logs 50 --grep error  # service unit report: status + last exit code + journal tail (exit 1 when failed — a patrol probe)
 witr-rs --watch 5 --alert-load 8 --alert-mem-pct 90 # machine-wide watchdog: load / memory-percent threshold alerts
