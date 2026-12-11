@@ -1623,6 +1623,39 @@ pub struct Cli {
 mod tests {
     use super::*;
 
+    /// The man page and completion generators ride the same Command the
+    /// CLI builds — a flag whose derive metadata breaks (a renamed value
+    /// enum, a bad parser) panics or renders empty here first, in the
+    /// test, instead of in a user's rc-file setup.
+    #[test]
+    fn man_page_and_completions_generate_for_every_shell() {
+        use clap::CommandFactory as _;
+        use clap_complete::{generate, Shell};
+        use clap_mangen::Man;
+
+        let mut cmd = crate::cli::Cli::command();
+        let mut page = Vec::new();
+        Man::new(cmd.clone()).render(&mut page).expect("man page renders");
+        let page = String::from_utf8_lossy(&page).into_owned();
+        assert!(page.contains(".TH"), "roff header missing: {page}");
+        // flag growth lands in the page — roff escapes hyphens, so
+        // assert on the escaped flag bodies
+        assert!(page.contains(r"alert\-service\-conns"), "{page}");
+        assert!(page.contains(r"events\-digest"), "{page}");
+
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+            let mut buf = Vec::new();
+            generate(shell, &mut cmd, "witr-rs", &mut buf);
+            let script = String::from_utf8_lossy(&buf).into_owned();
+            assert!(!script.trim().is_empty(), "{shell:?} generated nothing");
+            // the completions know the binary's name
+            assert!(script.contains("witr"), "{shell:?} script misses the name");
+        }
+    }
+
+mod cli_tests {
+    use super::*;
+
     #[test]
     fn help_language_defaults_to_chinese_and_flips_on_english() {
         ENGLISH.store(false, Ordering::Relaxed);
@@ -1659,4 +1692,5 @@ mod tests {
         assert!(cli.alert_new_proc.is_empty());
         assert!(!cli.alert_container);
     }
+}
 }
