@@ -280,7 +280,7 @@ fn rm_file_pids(path: &str) -> PlatResult<Vec<Pid>> {
     unsafe {
         let mut session: u32 = 0;
         let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
-        RmStartSession(&mut session, 0, PWSTR(key.as_mut_ptr()))
+        RmStartSession(&mut session, None, PWSTR(key.as_mut_ptr()))
             .ok()
             .map_err(|e| PlatError::Failed(format!("RmStartSession: {e}")))?;
         let result = (|| -> PlatResult<Vec<Pid>> {
