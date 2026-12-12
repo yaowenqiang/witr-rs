@@ -132,11 +132,34 @@ def audit_readme_examples():
             findings.append(f"readme examples: {name} uses --{tok}, which doesn't exist")
 
 
+PROSE_PLACEHOLDERS = {
+    "flag",  # generic placeholder in the doctor's silent-flag column docs
+    "alert-",  # "--alert-*" wildcard family references
+}
+
+
+def audit_readme_prose_refs():
+    """Every backticked --flag mentioned anywhere in the READMEs must
+    exist — prose references rot silently when a flag is renamed."""
+    known = set(FLAG_RE.findall(CLI))
+    known |= bare_long_fields()
+    known |= BUILTIN_FLAGS
+    for name in ["README.md", "README.en.md"]:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        refs = set(re.findall(r"`(--[a-z][a-z-]+)", text))
+        unknown = sorted(
+            r for r in refs if r[2:] not in known and r[2:] not in PROSE_PLACEHOLDERS
+        )
+        for tok in unknown:
+            findings.append(f"readme prose: {name} references --{tok}, which doesn't exist")
+
+
 def main():
     audit_dead_flags()
     audit_config_vocabulary()
     audit_sentinel_reach()
     audit_readme_examples()
+    audit_readme_prose_refs()
     if findings:
         print(f"{len(findings)} drift finding(s):")
         for f in findings:
