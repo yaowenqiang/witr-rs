@@ -6463,6 +6463,17 @@ fn main() {
                     std::process::exit(5);
                 }
             };
+            // --follow tails ONE literal file (the file receiving new
+            // appends can't be inferred from a glob — rotation naming
+            // doesn't encode recency), so a pattern + --follow errors
+            // by name instead of failing later with a confusing NotFound
+            if cli.follow && (path.contains('*') || path.contains('?') || paths.len() != 1) {
+                eprintln!(
+                    "--replay --follow needs a single literal file; \"{path}\" expands to {} — follow the live log's path directly",
+                    paths.len()
+                );
+                std::process::exit(4);
+            }
             let mut merged: Vec<history::TuiEvent> = Vec::new();
             for rp in &paths {
                 match history::load_events_log(rp) {
@@ -7500,6 +7511,10 @@ fn main() {
                 "launchctl unload: not run (job not loaded?)".into()
             });
         }
+        #[cfg(target_os = "windows")]
+        notes.push(
+            "remove the scheduled task manually (admin): schtasks /Delete /TN witr-rs /F".into(),
+        );
         match std::fs::remove_file(&path) {
             Ok(()) => notes.push(format!("removed {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
