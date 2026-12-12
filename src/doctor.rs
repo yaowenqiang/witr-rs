@@ -38,6 +38,37 @@ fn probe_cmd(cmd: &str, args: &[&str]) -> (bool, String) {
 
 /// The whole check list for this platform. Every entry is best-effort —
 /// a probe failure IS the report, never an error.
+/// The `--config` profile check, pure over (path, file text) — the
+/// run_checks entry reads the file and calls this.
+fn config_profile_check_pair(path: &str, text: Option<&str>) -> DoctorCheck {
+    match text {
+        Some(text) => {
+            let (profile, warnings) = crate::config::Config::parse(text);
+            let armed = crate::config::Config::armed_sentinel_count(&profile);
+            let detail = if warnings.is_empty() {
+                format!("{path}: folds clean, {armed} sentinel(s) armed")
+            } else {
+                format!(
+                    "{path}: folds with {} skipped line(s) — global-config rules (unknown keys warn, they don't exit)",
+                    warnings.len()
+                )
+            };
+            check(
+                "config profile",
+                true,
+                detail,
+                "SIGHUP re-folds it; --install-service bakes the path into the unit",
+            )
+        }
+        None => check(
+            "config profile",
+            false,
+            format!("{path}: unreadable"),
+            "the --config file is unreadable — thresholds fall back to the user-global config",
+        ),
+    }
+}
+
 pub fn run_checks(cli: Option<&crate::cli::Cli>) -> Vec<DoctorCheck> {
     let mut out = Vec::new();
 
@@ -46,31 +77,9 @@ pub fn run_checks(cli: Option<&crate::cli::Cli>) -> Vec<DoctorCheck> {
     // "did my profile actually do anything" answered at deploy time.
     // cli.form carries both --config FILE and --config=FILE shapes (the
     // env::args scan missed the equals form)
-    let profile_path = cli.and_then(|c| c.config.as_deref());
-    if let Some(path) = profile_path {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let (profile, warnings) = crate::config::Config::parse(&text);
-                let armed = crate::config::Config::armed_sentinel_count(&profile);
-                let detail = if warnings.is_empty() {
-                    format!("{path}: folds clean, {armed} sentinel(s) armed")
-                } else {
-                    format!(
-                        "{path}: folds with {} skipped line(s) — global-config rules (unknown keys warn, they don't exit)",
-                        warnings.len()
-                    )
-                };
-                out.push(check("config profile", true, detail, "SIGHUP re-folds it; --install-service bakes the path into the unit"));
-            }
-            Err(e) => {
-                out.push(check(
-                    "config profile",
-                    false,
-                    format!("{path}: {e}"),
-                    "the --config file is unreadable — thresholds fall back to the user-global config",
-                ));
-            }
-        }
+    if let Some(path) = cli.and_then(|c| c.config.as_deref()) {
+        let text = std::fs::read_to_string(path).ok();
+        out.push(config_profile_check_pair(path, text.as_deref()));
     }
 
     // privileges first: they color everything else
@@ -340,7 +349,30 @@ pub fn render_checks(checks: &[DoctorCheck], p: &crate::render::Painter) -> Stri
 mod tests {
     use super::*;
 
-    #[test]
+        #[test]
+    fn config_profile_check_reports_fold_armed_and_unreadable() {
+        // clean fold: the armed count is the headline
+        let ok = config_profile_check_pair(
+            "/tmp/wd-doc.toml",
+            Some("alert_load = 4\nalert_service_cpu = 80\nalert_listen_change = true\n"),
+        );
+        assert!(ok.ok);
+        assert!(ok.detail.contains("folds clean"), "{}", ok.detail);
+        assert!(ok.detail.contains("3 sentinel(s) armed"), "{}", ok.detail);
+
+        // a typo'd key warns under global rules but still folds — the
+        // skipped-line count renders
+        let skipped = config_profile_check_pair("/tmp/x.toml", Some("alert_lod = 4\n"));
+        assert!(skipped.ok);
+        assert!(skipped.detail.contains("1 skipped line(s)"), "{}", skipped.detail);
+
+        // unreadable → the honest not-ok row
+        let unreadable = config_profile_check_pair("/tmp/none.toml", None);
+        assert!(!unreadable.ok);
+        assert!(unreadable.detail.contains("unreadable"), "{}", unreadable.detail);
+    }
+
+#[test]
     fn render_marks_missing_and_names_the_silent_flags() {
         let checks = vec![
             check("systemd", true, "systemd running".into(),
