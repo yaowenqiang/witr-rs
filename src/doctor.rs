@@ -41,6 +41,38 @@ fn probe_cmd(cmd: &str, args: &[&str]) -> (bool, String) {
 pub fn run_checks() -> Vec<DoctorCheck> {
     let mut out = Vec::new();
 
+    // the config profile check (any platform): when --config armed one,
+    // report how many keys folded and which sentinels the profile arms —
+    // "did my profile actually do anything" answered at deploy time
+    let profile_path = std::env::args()
+        .position(|a| a == "--config")
+        .and_then(|i| std::env::args().nth(i + 1));
+    if let Some(path) = profile_path {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let (profile, warnings) = crate::config::Config::parse(&text);
+                let armed = crate::config::Config::armed_sentinel_count(&profile);
+                let detail = if warnings.is_empty() {
+                    format!("{path}: folds clean, {armed} sentinel(s) armed")
+                } else {
+                    format!(
+                        "{path}: folds with {} skipped line(s) — global-config rules (unknown keys warn, they don't exit)",
+                        warnings.len()
+                    )
+                };
+                out.push(check("config profile", true, detail, "SIGHUP re-folds it; --install-service bakes the path into the unit"));
+            }
+            Err(e) => {
+                out.push(check(
+                    "config profile",
+                    false,
+                    format!("{path}: {e}"),
+                    "the --config file is unreadable — thresholds fall back to the user-global config",
+                ));
+            }
+        }
+    }
+
     // privileges first: they color everything else
     #[cfg(unix)]
     {

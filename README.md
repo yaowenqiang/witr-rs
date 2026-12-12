@@ -226,7 +226,7 @@ Rust 实现的 [pranshuparmar/witr](https://github.com/pranshuparmar/witr)（Go�
 
 **示例审计门**:`tools/audit.py` 第四查——两份 README 示例板里的每个 `--旗标` 必须真实存在(引号内命令串剥除、裸 `long` 派生名收集、clap 内建白名单),三条负测试各验一类。
 
-**`--doctor` 探服务哨兵**：能力检查加一行 service cgroups——system.slice 下单元数、memory/cpu/io 三个计数器各自可读与否（三全则报\"完整服务哨兵三件套可武装\"，缺哪个点名哪个——armed 但计数器缺席的哨兵保持安静而非报错）。装完看门狗先 `--doctor` 一眼，配置故事在此闭环。再一行 **socket attribution**：当前非 LISTEN 连接数与经 cgroup 路径归到单元的个数（\"连接词汇武装\"/无人认领时如实报）——连接哨兵、矩阵、CONNS 列的依赖链在部署时即可验证。
+**`--doctor` 探服务哨兵**：能力检查加一行 service cgroups——system.slice 下单元数、memory/cpu/io 三个计数器各自可读与否（三全则报\"完整服务哨兵三件套可武装\"，缺哪个点名哪个——armed 但计数器缺席的哨兵保持安静而非报错）。装完看门狗先 `--doctor` 一眼，配置故事在此闭环。再一行 **socket attribution**：当前非 LISTEN 连接数与经 cgroup 路径归到单元的个数（\"连接词汇武装\"/无人认领时如实报）——连接哨兵、矩阵、CONNS 列的依赖链在部署时即可验证。第三行 **config profile**（带 `--config` 时）：画像折叠是否干净、武装了几个哨兵（`folds clean, 3 sentinel(s) armed`）——\"我的画像到底干了什么\"部署时即答。
 
 **起步模板（`--config-template FILE`）**：一条命令写出带注释的起步画像——全部可配置键按哨兵家族分组（46 个键），默认全部注释（取消注释即武装），一句注释说明用途。模板与解析器**锁步测试**：模板里每个键与示例值都必须过解析器零警告——加新哨兵忘了模板直接编译失败，语汇永不漂移。三步成看门狗：`--config-template /etc/witr-watchdog.toml` → 编辑取消注释 → `--install-service` 烘焙单元引用该文件。
 

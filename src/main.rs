@@ -6452,17 +6452,29 @@ fn main() {
     }
 
     let replayed = match &cli.replay {
-        Some(path) => match history::load_events_log(path) {
-            Ok(events) if !events.is_empty() => events,
-            Ok(_) => {
-                eprintln!("--replay {path}: no valid events found");
-                std::process::exit(4);
+        Some(path) => {
+            // the input family's rule: globs expand in-tool (Windows cmd
+            // never does); --replay reads one timeline, so an ambiguous
+            // pattern asks to be narrowed
+            let path = match expand_input_one(path, "--replay") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("--replay {path}: {e}");
+                    std::process::exit(5);
+                }
+            };
+            match history::load_events_log(&path) {
+                Ok(events) if !events.is_empty() => events,
+                Ok(_) => {
+                    eprintln!("--replay {path}: no valid events found");
+                    std::process::exit(4);
+                }
+                Err(e) => {
+                    eprintln!("--replay {path}: {e}");
+                    std::process::exit(4);
+                }
             }
-            Err(e) => {
-                eprintln!("--replay {path}: {e}");
-                std::process::exit(4);
-            }
-        },
+        }
         None => Vec::new(),
     };
     // --since + --replay without -i: print the recorded-activity digest

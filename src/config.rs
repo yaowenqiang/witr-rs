@@ -107,6 +107,62 @@ pub struct Config {
 }
 
 impl Config {
+    /// How many sentinel thresholds this config arms — the --doctor
+    /// profile check's headline number.
+    pub fn armed_sentinel_count(&self) -> usize {
+        let fields: Vec<Option<f64>> = vec![
+            self.alert_cpu,
+            self.alert_io,
+            self.alert_load,
+            self.alert_psi,
+            self.alert_disk_eta,
+            self.alert_deleted_gb,
+            self.alert_timers_stale,
+            self.alert_leak,
+            self.alert_fd_leak,
+            self.alert_thr_leak,
+            self.alert_service_cpu,
+            self.alert_service_io,
+            self.alert_mem_eta,
+            self.alert_disk_busy,
+            self.alert_temp,
+            self.alert_deviation,
+            self.alert_container_cpu,
+        ];
+        let mut armed = fields.iter().filter(|v| v.is_some()).count();
+        // u64/u32 thresholds — a uniform Option<u64> view via map
+        let u64s: Vec<Option<u64>> = vec![
+            self.alert_inodes,
+            self.alert_gpu_mem_pct,
+            self.alert_service_mem,
+            self.alert_service_conns,
+            self.alert_mem_avail_mb,
+            self.alert_swap_pct,
+            self.alert_retrans,
+            self.alert_nic_drop,
+            self.alert_oom,
+            self.alert_disk,
+            self.alert_mem,
+            self.alert_fd,
+            self.alert_mem_pct,
+            self.alert_net,
+            self.alert_conn,
+            self.alert_threads,
+            self.alert_count.map(|v| v as u64),
+            self.alert_net_per_proc,
+            self.alert_zombies,
+            self.alert_dstate,
+            self.alert_failed_units,
+            self.alert_container_mem_pct,
+        ];
+        armed += u64s.iter().filter(|v| v.is_some()).count();
+        armed += self.alert_container.unwrap_or(false) as usize;
+        armed += self.alert_exe_changed.unwrap_or(false) as usize;
+        armed += self.alert_new_remote.unwrap_or(false) as usize;
+        armed += self.alert_listen_change.unwrap_or(false) as usize;
+        armed
+    }
+
     /// User-level config path for the current platform (XDG respected on
     /// Linux). None when no base dir is resolvable.
     pub fn path() -> Option<PathBuf> {
@@ -580,6 +636,20 @@ fn parse_string_array(value: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn armed_sentinel_count_counts_every_threshold_kind() {
+        // f64 + u64 + bool threshold kinds each count once
+        let (cfg, _) = Config::parse(
+            "alert_load = 4\nalert_mem = 2048\nalert_listen_change = true\n",
+        );
+        assert_eq!(cfg.armed_sentinel_count(), 3);
+        // nothing armed → 0
+        assert_eq!(Config::default().armed_sentinel_count(), 0);
+        // the starter template is a menu — zero armed
+        let (tmpl_cfg, _) = Config::parse(&Config::template());
+        assert_eq!(tmpl_cfg.armed_sentinel_count(), 0);
+    }
+
     #[test]
     fn the_template_round_trips_clean_through_the_parser() {
         // lockstep: every key in the starter profile must parse with a
