@@ -180,7 +180,8 @@ Rust 实现的 [pranshuparmar/witr](https://github.com/pranshuparmar/witr)（Go�
 | `p` `t` `n` `s` | Ports 页按 端口 / 协议 / 地址 / 状态 排序 |
 | `i` `n` `r` `g` `s` `p` | Containers 页按 ID / 名称 / 运行时 / 镜像 / 状态 / compose 项目 排序 |
 | `p` `n` `t` `m` `f` | Locks 页按 PID / 进程 / 类型 / 模式 / 路径 排序 |
-| `n` `m` `s` `p` | Services 页按 名称 / 管理器 / 状态 / 主 pid 排序 |
+| `n` `m` `s` `p` `e` `c` | Services 页按 名称 / 管理器 / 状态 / 主 pid / 内存 / 连接数 排序(数值列降序优先) |
+| `f` | Services 页翻转 failed-only 过滤(舰队行同样生效) |
 | `t` `e` `p` `n` | Events 页按 时间 / 事件 / PID / 进程 排序（时间默认最新在前，重复按切换升降序） |
 | `T` | Processes 页：树形视图 ↔ 平铺表格（子进程嵌在父进程下；搜索时显示平铺） |
 | `F` | Logs 页：切换实时日志流（容器 `logs -f` / journald `journalctl -f` / macOS `log stream`，按来源自动选择命令） |

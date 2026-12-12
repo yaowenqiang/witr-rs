@@ -186,7 +186,8 @@ Vim-style browsing (aligned with the Go witr):
 | `p` `t` `n` `s` | Ports tab: sort by port / proto / address / state |
 | `i` `n` `r` `g` `s` `p` | Containers tab: sort by ID / name / runtime / image / status / compose project |
 | `p` `n` `t` `m` `f` | Locks tab: sort by PID / process / type / mode / path |
-| `n` `m` `s` `p` | Services tab: sort by name / manager / state / main pid |
+| `n` `m` `s` `p` `e` `c` | Services tab: sort by name / manager / state / main pid / memory / connections (numeric columns descending first) |
+| `f` | Services tab: flip the failed-only filter (fleet rows included) |
 | `t` `e` `p` `n` | Events tab: sort by time / event / PID / process (time defaults newest-first; press again to flip direction) |
 | `T` | Processes tab: tree view ↔ flat table (children nest under their parent; a live search shows flat) |
 | `F` | Logs page: toggle the live log stream (container `logs -f` / journald `journalctl -f` / macOS `log stream` — the command follows the source) |
