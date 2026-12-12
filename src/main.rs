@@ -6454,26 +6454,31 @@ fn main() {
     let replayed = match &cli.replay {
         Some(path) => {
             // the input family's rule: globs expand in-tool (Windows cmd
-            // never does); --replay reads one timeline, so an ambiguous
-            // pattern asks to be narrowed
-            let path = match expand_input_one(path, "--replay") {
-                Ok(p) => p,
+            // never does). Multiple files merge into one timeline — the
+            // ring wants newest-first, so merged files interleave by stamp
+            let paths = match expand_input_pattern(path) {
+                Ok(ps) => ps,
                 Err(e) => {
                     eprintln!("--replay {path}: {e}");
                     std::process::exit(5);
                 }
             };
-            match history::load_events_log(&path) {
-                Ok(events) if !events.is_empty() => events,
-                Ok(_) => {
-                    eprintln!("--replay {path}: no valid events found");
-                    std::process::exit(4);
-                }
-                Err(e) => {
-                    eprintln!("--replay {path}: {e}");
-                    std::process::exit(4);
+            let mut merged: Vec<history::TuiEvent> = Vec::new();
+            for rp in &paths {
+                match history::load_events_log(rp) {
+                    Ok(mut events) => merged.append(&mut events),
+                    Err(e) => {
+                        eprintln!("--replay {rp}: {e}");
+                        std::process::exit(5);
+                    }
                 }
             }
+            merged.sort_by_key(|e| std::cmp::Reverse(e.at_unix));
+            if merged.is_empty() {
+                eprintln!("--replay {path}: no valid events found");
+                std::process::exit(4);
+            }
+            merged
         }
         None => Vec::new(),
     };
