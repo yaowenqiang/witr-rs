@@ -22,6 +22,13 @@ python3 tools/audit.py                        # vocabulary lockstep gate
 - The two cross-target `cargo check`s keep all three platform modules
   type-validating from one host (the reason they carry explicit
   non-native stubs).
+- **Refresh the local stable toolchain before declaring "passes
+  locally"**: CI's `dtolnay/rust-toolchain@stable` resolves to the
+  latest stable each run, and clippy grows lints between releases —
+  code that passes a stale local stable can fail CI's newer one
+  (single-element for-loops, new borrow lints). `rustup toolchain
+  install stable --profile minimal && rustup run stable cargo clippy
+  --all-targets -- -D warnings` reproduces the CI gate exactly.
 
 ## Disk-full recovery (in this order)
 
