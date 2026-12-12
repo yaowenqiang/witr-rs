@@ -7500,6 +7500,10 @@ fn main() {
                 "launchctl unload: not run (job not loaded?)".into()
             });
         }
+        #[cfg(target_os = "windows")]
+        notes.push(
+            "remove the scheduled task manually (admin): schtasks /Delete /TN witr-rs /F".into(),
+        );
         match std::fs::remove_file(&path) {
             Ok(()) => notes.push(format!("removed {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
