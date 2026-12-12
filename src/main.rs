@@ -6787,16 +6787,13 @@ fn main() {
         // multi-file like --events-digest: consecutive watch sessions'
         // recordings concatenate into one aggregate ("this week" = the
         // three session files that make it up)
-        let mut agg_paths: Vec<String> = Vec::new();
-        for pattern in &[path] {
-            match expand_input_pattern(pattern) {
-                Ok(mut ps) => agg_paths.append(&mut ps),
-                Err(e) => {
-                    eprintln!("--agg {pattern}: {e}");
-                    std::process::exit(5);
-                }
+        let agg_paths = match expand_input_pattern(path) {
+            Ok(ps) => ps,
+            Err(e) => {
+                eprintln!("--agg {path}: {e}");
+                std::process::exit(5);
             }
-        }
+        };
         let mut text = String::new();
         for ap in &agg_paths {
             match std::fs::read_to_string(ap) {
@@ -6919,16 +6916,13 @@ fn main() {
         // --agg --compare FILE: two windows face to face — the same
         // fold both boards use, then a join by program name (or user)
         if let Some(other_path) = &cli.compare {
-            let mut other_paths: Vec<String> = Vec::new();
-            for pattern in &[other_path] {
-                match expand_input_pattern(pattern) {
-                    Ok(mut ps) => other_paths.append(&mut ps),
-                    Err(e) => {
-                        eprintln!("--compare {pattern}: {e}");
-                        std::process::exit(5);
-                    }
+            let other_paths = match expand_input_pattern(other_path) {
+                Ok(ps) => ps,
+                Err(e) => {
+                    eprintln!("--compare {other_path}: {e}");
+                    std::process::exit(5);
                 }
-            }
+            };
             let mut other_text = String::new();
             for op in &other_paths {
                 match std::fs::read_to_string(op) {
