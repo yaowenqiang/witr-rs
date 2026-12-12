@@ -4653,7 +4653,25 @@ pub(crate) struct DigestRow {
 /// pattern (`*`/`?`) expands in-tool because Windows cmd never does it
 /// for you (a quoted glob reaches the binary unexpanded). No matches →
 /// an error naming the pattern.
-pub(crate) fn expand_digest_pattern(pattern: &str) -> Result<Vec<String>, String> {
+fn paths_append(dest: &mut Vec<String>, src: &mut Vec<String>) {
+    dest.append(src);
+}
+
+/// The single-file form: expansion must land on exactly one path —
+/// ambiguous patterns error by name instead of guessing.
+fn expand_input_one(pattern: &str, flag: &str) -> Result<String, String> {
+    let mut paths = expand_input_pattern(pattern)?;
+    match paths.len() {
+        1 => Ok(paths.remove(0)),
+        0 => Err(format!("no files match {pattern}")),
+        _ => Err(format!(
+            "{pattern} matches {} files; {flag} reads one — narrow the pattern",
+            paths.len()
+        )),
+    }
+}
+
+pub(crate) fn expand_input_pattern(pattern: &str) -> Result<Vec<String>, String> {
     if !pattern.contains('*') && !pattern.contains('?') {
         return Ok(vec![pattern.to_string()]);
     }
@@ -6387,7 +6405,7 @@ fn main() {
         // existing glob crate); a literal path reads as-is
         let mut paths: Vec<String> = Vec::new();
         for pattern in &cli.events_digest {
-            match expand_digest_pattern(pattern) {
+            match expand_input_pattern(pattern) {
                 Ok(mut ps) => paths.append(&mut ps),
                 Err(e) => {
                     eprintln!("--events-digest {pattern}: {e}");
@@ -6480,7 +6498,14 @@ fn main() {
     // exit-5 error before any TUI starts; the parsed points ride the Seed
     let (mut samples, mut samples_source) = (Vec::new(), String::new());
     if let Some(path) = &cli.samples {
-        match std::fs::read_to_string(path)
+        let path = match expand_input_one(path, "--samples") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("--samples {path}: {e}");
+                std::process::exit(5);
+            }
+        };
+        match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| parse_record_system(&t))
         {
@@ -6742,7 +6767,14 @@ fn main() {
             );
             std::process::exit(4);
         }
-        let text = match std::fs::read_to_string(path) {
+        let path = match expand_input_one(path, "--agg") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("--agg {path}: {e}");
+                std::process::exit(5);
+            }
+        };
+        let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("--agg {path}: {e}");
@@ -6861,7 +6893,14 @@ fn main() {
         // --agg --compare FILE: two windows face to face — the same
         // fold both boards use, then a join by program name (or user)
         if let Some(other_path) = &cli.compare {
-            let other_text = match std::fs::read_to_string(other_path) {
+            let other_path = match expand_input_one(other_path, "--compare") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("--compare {other_path}: {e}");
+                    std::process::exit(5);
+                }
+            };
+            let other_text = match std::fs::read_to_string(&other_path) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("--compare {other_path}: {e}");
@@ -7007,7 +7046,17 @@ fn main() {
             std::process::exit(4);
         }
         let mut named: Vec<(String, String, Vec<SysPoint>)> = Vec::new(); // (path, text, points)
-        for path in &cli.plot {
+        let mut plot_paths: Vec<String> = Vec::new();
+        for pattern in &cli.plot {
+            match expand_input_pattern(pattern) {
+                Ok(mut ps) => paths_append(&mut plot_paths, &mut ps),
+                Err(e) => {
+                    eprintln!("--plot {pattern}: {e}");
+                    std::process::exit(5);
+                }
+            }
+        }
+        for path in &plot_paths {
             let text = match std::fs::read_to_string(path) {
                 Ok(t) => t,
                 Err(e) => {
@@ -7060,7 +7109,17 @@ fn main() {
             std::process::exit(4);
         }
         let mut events = Vec::new();
-        for path in &cli.plot_events {
+        let mut ev_paths: Vec<String> = Vec::new();
+        for pattern in &cli.plot_events {
+            match expand_input_pattern(pattern) {
+                Ok(mut ps) => paths_append(&mut ev_paths, &mut ps),
+                Err(e) => {
+                    eprintln!("--plot-events {pattern}: {e}");
+                    std::process::exit(5);
+                }
+            }
+        }
+        for path in &ev_paths {
             let text = match std::fs::read_to_string(path) {
                 Ok(t) => t,
                 Err(e) => {
@@ -7742,7 +7801,14 @@ fn main() {
         } else {
             Vec::new()
         };
-        let baseline = match snapshot::load_baseline(path) {
+        let path = match expand_input_one(path, "--baseline") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("--baseline {path}: {e}");
+                std::process::exit(5);
+            }
+        };
+        let baseline = match snapshot::load_baseline(&path) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("--baseline {path}: {e}");
@@ -9962,10 +10028,29 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
     }
 
     #[test]
+    fn expand_input_one_lands_exactly_one_or_errors_by_name() {
+        // single match passes through
+        std::fs::create_dir_all("/tmp/wone").unwrap();
+        std::fs::write("/tmp/wone/only.jsonl", "{}").unwrap();
+        assert_eq!(
+            expand_input_one("/tmp/wone/only.jsonl", "--agg").unwrap(),
+            "/tmp/wone/only.jsonl".to_string()
+        );
+        // ambiguous → the error names the count and the flag
+        std::fs::write("/tmp/wone/two.jsonl", "{}").unwrap();
+        let err = expand_input_one("/tmp/wone/*.jsonl", "--agg").unwrap_err();
+        assert!(err.contains("matches 2 files"), "{err}");
+        assert!(err.contains("--agg"), "{err}");
+        // zero → names the pattern
+        let err = expand_input_one("/tmp/wone/*.nope", "--agg").unwrap_err();
+        assert!(err.contains("*.nope"), "{err}");
+    }
+
+    #[test]
     fn digest_pattern_expands_globs_and_passes_literals() {
         // literal paths pass through untouched (even with no filesystem)
         assert_eq!(
-            expand_digest_pattern("/tmp/one.jsonl").unwrap(),
+            expand_input_pattern("/tmp/one.jsonl").unwrap(),
             vec!["/tmp/one.jsonl".to_string()]
         );
         // a pattern expands in sorted order — Windows cmd never does it
@@ -9973,13 +10058,13 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         std::fs::write("/tmp/wglob/b.jsonl", "{}").unwrap();
         std::fs::write("/tmp/wglob/a.jsonl", "{}").unwrap();
         std::fs::write("/tmp/wglob/c.txt", "{}").unwrap();
-        let got = expand_digest_pattern("/tmp/wglob/*.jsonl").unwrap();
+        let got = expand_input_pattern("/tmp/wglob/*.jsonl").unwrap();
         assert_eq!(got, vec!["/tmp/wglob/a.jsonl", "/tmp/wglob/b.jsonl"]);
         // a question mark matches one character
-        let got = expand_digest_pattern("/tmp/wglob/?.jsonl").unwrap();
+        let got = expand_input_pattern("/tmp/wglob/?.jsonl").unwrap();
         assert_eq!(got.len(), 2);
         // no matches → the error names the pattern
-        assert!(expand_digest_pattern("/tmp/wglob/*.nope").is_err());
+        assert!(expand_input_pattern("/tmp/wglob/*.nope").is_err());
     }
 
     #[test]
