@@ -4672,7 +4672,7 @@ fn expand_input_one(pattern: &str, flag: &str) -> Result<String, String> {
 }
 
 pub(crate) fn expand_input_pattern(pattern: &str) -> Result<Vec<String>, String> {
-    if !pattern.contains('*') && !pattern.contains('?') {
+    if !pattern.contains('*') && !pattern.contains('?') && !pattern.contains('[') {
         return Ok(vec![pattern.to_string()]);
     }
     let mut matched = Vec::new();
@@ -6784,20 +6784,29 @@ fn main() {
             );
             std::process::exit(4);
         }
-        let path = match expand_input_one(path, "--agg") {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("--agg {path}: {e}");
-                std::process::exit(5);
+        // multi-file like --events-digest: consecutive watch sessions'
+        // recordings concatenate into one aggregate ("this week" = the
+        // three session files that make it up)
+        let mut agg_paths: Vec<String> = Vec::new();
+        for pattern in &[path] {
+            match expand_input_pattern(pattern) {
+                Ok(mut ps) => agg_paths.append(&mut ps),
+                Err(e) => {
+                    eprintln!("--agg {pattern}: {e}");
+                    std::process::exit(5);
+                }
             }
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("--agg {path}: {e}");
-                std::process::exit(5);
+        }
+        let mut text = String::new();
+        for ap in &agg_paths {
+            match std::fs::read_to_string(ap) {
+                Ok(t) => text.push_str(&t),
+                Err(e) => {
+                    eprintln!("--agg {ap}: {e}");
+                    std::process::exit(5);
+                }
             }
-        };
+        }
         // --since slices every board's input to the recent window
         let cutoff = since_secs.map(|s| util::now_unix() - s as i64);
         // --agg --check: the sentinel replay — walk the machine samples
@@ -6840,7 +6849,7 @@ fn main() {
                 let doc = serde_json::json!({
                     "schema_version": SCHEMA_VERSION,
                     "generated_at": util::now_unix(),
-                    "source": path,
+                    "source": agg_paths,
                     "ticks": points.len(),
                     "episodes": episodes,
                     "not_judgeable": not_judgeable,
@@ -6883,7 +6892,7 @@ fn main() {
                 let doc = serde_json::json!({
                     "schema_version": SCHEMA_VERSION,
                     "generated_at": util::now_unix(),
-                    "source": path,
+                    "source": agg_paths,
                     "window": w,
                 });
                 write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
@@ -6910,20 +6919,26 @@ fn main() {
         // --agg --compare FILE: two windows face to face — the same
         // fold both boards use, then a join by program name (or user)
         if let Some(other_path) = &cli.compare {
-            let other_path = match expand_input_one(other_path, "--compare") {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("--compare {other_path}: {e}");
-                    std::process::exit(5);
+            let mut other_paths: Vec<String> = Vec::new();
+            for pattern in &[other_path] {
+                match expand_input_pattern(pattern) {
+                    Ok(mut ps) => other_paths.append(&mut ps),
+                    Err(e) => {
+                        eprintln!("--compare {pattern}: {e}");
+                        std::process::exit(5);
+                    }
                 }
-            };
-            let other_text = match std::fs::read_to_string(&other_path) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("--compare {other_path}: {e}");
-                    std::process::exit(5);
+            }
+            let mut other_text = String::new();
+            for op in &other_paths {
+                match std::fs::read_to_string(op) {
+                    Ok(t) => other_text.push_str(&t),
+                    Err(e) => {
+                        eprintln!("--compare {op}: {e}");
+                        std::process::exit(5);
+                    }
                 }
-            };
+            }
             let other = parse_record_processes(&other_text);
             if other.is_empty() {
                 eprintln!(
@@ -6944,8 +6959,8 @@ fn main() {
                 let doc = serde_json::json!({
                     "schema_version": SCHEMA_VERSION,
                     "generated_at": util::now_unix(),
-                    "base": path,
-                    "compare": other_path,
+                    "base": agg_paths,
+                    "compare": other_paths,
                     "ranked_by_delta_of": match metric {
                         cli::TopMetric::Mem => "rss_peak_mb",
                         cli::TopMetric::Io => "io_total_bytes",
@@ -6986,7 +7001,7 @@ fn main() {
                 let doc = serde_json::json!({
                     "schema_version": SCHEMA_VERSION,
                     "generated_at": util::now_unix(),
-                    "source": path,
+                    "source": agg_paths,
                     "window": {"from": window_from, "to": window_to, "ticks": ticks},
                     "ranked_by": ranked_by,
                     "user_count": rows.len(),
@@ -7007,7 +7022,7 @@ fn main() {
             let doc = serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
                 "generated_at": util::now_unix(),
-                "source": path,
+                "source": agg_paths,
                 "window": {"from": window_from, "to": window_to, "ticks": ticks},
                 "ranked_by": ranked_by,
                 "rows": rows,
@@ -10061,6 +10076,27 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // zero → names the pattern
         let err = expand_input_one("/tmp/wone/*.nope", "--agg").unwrap_err();
         assert!(err.contains("*.nope"), "{err}");
+    }
+
+    #[test]
+    fn agg_multi_file_merge_concats_samples() {
+        // two session files with the same identity: the fold sums across
+        // both — samples double, cpu integrates over both windows
+        let mk = |at: i64, cpu: f64| {
+            format!(
+                "timestamp,pid,user,name,cpu_pct,rss_mb\n{at},1,root,hog,{cpu},100.0"
+            )
+        };
+        // ticks 10s apart so the median spacing is 10s
+        let a = mk(1000, 90.0);
+        let b = mk(1010, 95.0);
+        let samples = parse_record_processes(&format!("{a}\n{b}"));
+        let rows = aggregate_record(&samples, crate::cli::TopMetric::Cpu, 10);
+        assert_eq!(rows.len(), 1, "one identity across both files: {rows:?}");
+        assert_eq!(rows[0].samples, 2);
+        // (90+95)/100 × 10s spacing = 18.5 CPU-seconds across both files
+        assert!((rows[0].cpu_seconds.unwrap() - 18.5).abs() < 1e-9, "{rows:?}");
+        assert_eq!(rows[0].cpu_peak, Some(95.0));
     }
 
     #[test]
