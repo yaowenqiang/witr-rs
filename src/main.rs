@@ -7456,6 +7456,72 @@ fn main() {
         std::process::exit(0);
     }
 
+    // --uninstall-service: the symmetric face — stop/disable/delete the
+    // default-path service, best-effort on every step, reporting what
+    // actually happened. Custom-path installs: delete that file manually.
+    if cli.uninstall_service {
+        if cli.install_service.is_some() {
+            eprintln!("--uninstall-service removes the default-path service; --install-service writes one — separate runs");
+            std::process::exit(4);
+        }
+        let path = service_default_path().unwrap_or_else(|| {
+            eprintln!("--uninstall-service: no home directory known");
+            std::process::exit(4);
+        });
+        let mut notes: Vec<String> = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            // only invoke the manager when the unit file still exists —
+            // a second run (or a never-installed box) otherwise reports a
+            // confusing manager failure before the honest "not installed"
+            if path.exists() {
+                let stopped = std::process::Command::new("systemctl")
+                    .args(["--user", "disable", "--now", "witr-rs.service"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                notes.push(if stopped {
+                    "systemctl --user disable --now: done".into()
+                } else {
+                    "systemctl --user disable --now: failed (manager unreachable? the unit still stopped if it ran)".into()
+                });
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let unloaded = std::process::Command::new("launchctl")
+                .args(["unload", &path.display().to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            notes.push(if unloaded {
+                "launchctl unload: done".into()
+            } else {
+                "launchctl unload: not run (job not loaded?)".into()
+            });
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => notes.push(format!("removed {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                notes.push(format!("{}: not installed", path.display()));
+            }
+            Err(e) => {
+                eprintln!("--uninstall-service {}: {e}", path.display());
+                std::process::exit(5);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+        }
+        for n in &notes {
+            crate::write_out(n);
+        }
+        std::process::exit(0);
+    }
+
     // --install-service: write the current flags as a service definition
     // and best-effort register it — a standalone mode (the point is to
     // persist what you just proved out interactively)

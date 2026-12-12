@@ -1368,6 +1368,15 @@ pub struct Cli {
     pub install_service: Option<String>,
 
     #[arg(
+        long,
+        help = t(
+            "卸载默认路径的看门狗服务(--install-service 的对称面):Linux 停止并 disable 后删除用户单元并 daemon-reload,macOS launchctl unload 后删除 plist,Windows 提示 schtasks /Delete 命令。自定义路径安装的服务请手动删除该文件",
+            "The symmetric face of --install-service: remove the default-path watchdog service — Linux stops and disables the unit, deletes it and daemon-reloads; macOS launchctl unloads and deletes the plist; Windows prints the schtasks /Delete command. Services installed at a custom path: delete that file manually"
+        )
+    )]
+    pub uninstall_service: bool,
+
+    #[arg(
         long = "audit",
         value_name = "CMD",
         help = t(
