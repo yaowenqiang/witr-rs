@@ -38,17 +38,17 @@ fn probe_cmd(cmd: &str, args: &[&str]) -> (bool, String) {
 
 /// The whole check list for this platform. Every entry is best-effort —
 /// a probe failure IS the report, never an error.
-pub fn run_checks() -> Vec<DoctorCheck> {
+pub fn run_checks(cli: Option<&crate::cli::Cli>) -> Vec<DoctorCheck> {
     let mut out = Vec::new();
 
     // the config profile check (any platform): when --config armed one,
     // report how many keys folded and which sentinels the profile arms —
-    // "did my profile actually do anything" answered at deploy time
-    let profile_path = std::env::args()
-        .position(|a| a == "--config")
-        .and_then(|i| std::env::args().nth(i + 1));
+    // "did my profile actually do anything" answered at deploy time.
+    // cli.form carries both --config FILE and --config=FILE shapes (the
+    // env::args scan missed the equals form)
+    let profile_path = cli.and_then(|c| c.config.as_deref());
     if let Some(path) = profile_path {
-        match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(path) {
             Ok(text) => {
                 let (profile, warnings) = crate::config::Config::parse(&text);
                 let armed = crate::config::Config::armed_sentinel_count(&profile);

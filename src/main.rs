@@ -7881,7 +7881,7 @@ fn main() {
     // probed live, with the reason it's missing and what goes silent.
     // Informational: exit 0 regardless (--json for scripts).
     if cli.doctor {
-        let checks = doctor::run_checks();
+        let checks = doctor::run_checks(Some(&cli));
         if cli.json {
             let doc = serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
