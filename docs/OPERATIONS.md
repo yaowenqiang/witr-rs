@@ -89,6 +89,19 @@ apart. It caught its first drift (a config key missing from the
 starter template) the day after it was written. Run it locally before
 every push; when it fails, the finding names the exact missing piece.
 
+## Never --amend a pushed commit
+
+`git commit --amend` after the commit is pushed (and especially after
+it's tagged) rewrites public history and swallows whatever is in the
+working tree into the old commit's message. It happened once: the
+amend folded a new feature + version bump into an already-released
+v1.3.15 commit, requiring a reset --soft recovery and leaving a
+mislabeled commit message on main (content was intact — verified by
+comparing tree hashes before adopting the remote). Rule: new commit,
+always; `git reset --soft <last-pushed>` to reorganize when needed,
+and compare `git cat-file -p <sha>` tree hashes to confirm content
+parity before adopting either side.
+
 ## Version discipline
 
 Bump `Cargo.toml` **in the feature commit** (three releases once shipped
