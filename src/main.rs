@@ -7475,6 +7475,20 @@ fn main() {
         std::process::exit(0);
     }
 
+    // the service name is baked into file paths — validate early so a
+    // hostile/typo'd name errors by name instead of writing somewhere odd
+    if !cli
+        .service_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        eprintln!(
+            "--service-name {:?}: use letters, digits, '-' or '_' only (it names unit files)",
+            cli.service_name
+        );
+        std::process::exit(4);
+    }
+
     // --remote: render other hosts' tables instead of the local machine's —
     // a standalone mode like --serve (the peers run `witr-rs --serve`).
     // With -i the TUI takes over instead: its Services tab renders the
