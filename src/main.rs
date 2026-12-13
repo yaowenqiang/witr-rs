@@ -7153,11 +7153,22 @@ fn main() {
             }
         }
         for path in &plot_paths {
-            let text = match std::fs::read_to_string(path) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("--plot {path}: {e}");
+            let text = if path == "-" {
+                // "-" reads the record from stdin (the pipe-native form)
+                use std::io::Read as _;
+                let mut buf = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                    eprintln!("--plot -: {e}");
                     std::process::exit(5);
+                }
+                buf
+            } else {
+                match std::fs::read_to_string(path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("--plot {path}: {e}");
+                        std::process::exit(5);
+                    }
                 }
             };
             let points = match parse_record_system(&text) {
@@ -7172,7 +7183,9 @@ fn main() {
         let (out, html, total) = if named.len() == 1 {
             let (path, text, points) = &named[0];
             let samples = parse_record_processes(text);
-            (format!("{path}.html"), plot_html(points, &samples), points.len())
+            // stdin input can't derive the name — the default chart name
+            let out = if path == "-" { "witr-plot.html".to_string() } else { format!("{path}.html") };
+            (out, plot_html(points, &samples), points.len())
         } else {
             let total: usize = named.iter().map(|(_, _, p)| p.len()).sum();
             let pairs: Vec<(String, Vec<SysPoint>)> = named
@@ -7216,11 +7229,21 @@ fn main() {
             }
         }
         for path in &ev_paths {
-            let text = match std::fs::read_to_string(path) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("--plot-events {path}: {e}");
+            let text = if path == "-" {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                    eprintln!("--plot-events -: {e}");
                     std::process::exit(5);
+                }
+                buf
+            } else {
+                match std::fs::read_to_string(path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("--plot-events {path}: {e}");
+                        std::process::exit(5);
+                    }
                 }
             };
             events.extend(parse_events_jsonl(&text));
@@ -7231,9 +7254,8 @@ fn main() {
             );
             std::process::exit(5);
         }
-        let (out, html) = if cli.plot_events.len() == 1 {
-            let path = &cli.plot_events[0];
-            (format!("{path}.html"), plot_events_html(&events, &cli.plot_events))
+        let (out, html) = if cli.plot_events.len() == 1 && cli.plot_events[0] != "-" {
+            (format!("{}.html", cli.plot_events[0]), plot_events_html(&events, &cli.plot_events))
         } else {
             (
                 "witr-events.html".to_string(),
