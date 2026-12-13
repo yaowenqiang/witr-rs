@@ -3854,6 +3854,21 @@ impl History {
 /// process's name, so their family comes from the metric word. Pure and
 /// table-driven so the digest rows stay stable as sentinels multiply.
 pub fn sentinel_signature(name: &str, detail: &str) -> &'static str {
+    // container/pod edges carry "container <name>" / "pod <key>" — the
+    // prefix names the family before the metric word is consulted
+    if name.strip_prefix("container ").is_some() {
+        let d = detail.to_lowercase();
+        return if d.starts_with("cpu") {
+            "container cpu"
+        } else if d.starts_with("memory") {
+            "container memory"
+        } else {
+            "container edge"
+        };
+    }
+    if name.starts_with("pod ") {
+        return "pod edge";
+    }
     if name != "system" && name != "container" && name != "pod" && !name.is_empty() {
         // per-process threshold alerts: the family is the metric
         let d = detail.to_lowercase();
@@ -4385,6 +4400,28 @@ mod tests {
         assert_eq!(sys("swap back under 80%"), "swap");
         assert_eq!(sys("memory avail back above 200 MB"), "memory floor");
         assert_eq!(sys("memory trend no longer heading under 4.0h"), "memory eta");
+
+        // container/pod edges carry prefixed names — family from the
+        // prefix, metric from the detail word
+        assert_eq!(
+            sentinel_signature("container web", "CPU 96% above 90 for 15s"),
+            "container cpu"
+        );
+        assert_eq!(
+            sentinel_signature(
+                "container db",
+                "memory 91% of limit above 90 for 15s"
+            ),
+            "container memory"
+        );
+        assert_eq!(
+            sentinel_signature("container web", "exited (exit code 137) — OOMKilled"),
+            "container edge"
+        );
+        assert_eq!(
+            sentinel_signature("pod data/mongo-0", "restart count 5 → 6 (crash loop?)"),
+            "pod edge"
+        );
 
         // unknown vocabulary lands in the catch-all, never misfiled
         assert_eq!(sys("something entirely new"), "other");
