@@ -1184,6 +1184,16 @@ pub struct Cli {
     pub events_digest: Vec<String>,
 
     #[arg(
+        long = "host",
+        value_name = "HOST",
+        help = t(
+            "搭配 --events-digest：按主机子串过滤体检行——\"只看 edge-1 的哨兵表现\"(fleet 事件携带完整 base,子串匹配即命中,如 --host edge-1)",
+            "Pairs with --events-digest: filter the digest rows by host substring -- \"only edge-1's sentinel record\" (fleet events carry the full base, a substring matches, e.g. --host edge-1)"
+        )
+    )]
+    pub host: Option<String>,
+
+    #[arg(
         long,
         value_name = "FILE",
         help = t(

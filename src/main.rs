@@ -6347,6 +6347,10 @@ fn main() {
         eprintln!("--by-user rolls up a --top board or an --agg recording; add one");
         std::process::exit(4);
     }
+    if cli.host.is_some() && cli.events_digest.is_empty() {
+        eprintln!("--host slices an --events-digest board; add --events-digest FILE");
+        std::process::exit(4);
+    }
     if cli.compare.is_some() && cli.agg.is_none() {
         eprintln!("--compare contrasts two recordings; give this window with --agg FILE");
         std::process::exit(4);
@@ -6432,7 +6436,13 @@ fn main() {
         let since = since_secs
             .map(|s| util::now_unix() - s as i64)
             .unwrap_or(0);
-        let rows_all = events_digest(&text, since);
+        let mut rows_all = events_digest(&text, since);
+        // --host slices the tally to one peer (substring: the events
+        // carry the full base URL, "edge-1" hits "http://edge-1:9100")
+        if let Some(h) = &cli.host {
+            let needle = h.to_lowercase();
+            rows_all.retain(|r| r.host.to_lowercase().contains(&needle));
+        }
         let rows: Vec<_> = rows_all
             .iter()
             .take(cli.count.unwrap_or(15).max(1))
