@@ -3902,6 +3902,8 @@ pub fn sentinel_signature(name: &str, detail: &str) -> &'static str {
         "service disk"
     } else if has("service(s) above") && has("% cpu") {
         "service cpu"
+    } else if has("service(s) above") && has("connections") {
+        "service connections"
     } else if has("service(s) above") {
         "service memory"
     } else if has("new listener") {
@@ -4332,6 +4334,10 @@ mod tests {
         assert_eq!(
             sys("1 new listener(s) — tcp:8443 — python3 (pid 6666)"),
             "new listener"
+        );
+        assert_eq!(
+            sys("3 service(s) above 100 connections for 15s — chatty.service 240"),
+            "service connections"
         );
         assert_eq!(sys("temperature 85°C at acpitz above 80°C"), "temperature");
         assert_eq!(sys("GPU memory gpu 0 (NVIDIA A100) 95% above 75%"), "gpu");
