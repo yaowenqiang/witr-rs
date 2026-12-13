@@ -7475,6 +7475,16 @@ fn main() {
         std::process::exit(0);
     }
 
+    // --service-name only means something to install/uninstall — the
+    // default browse mode would silently ignore it
+    if !cli.service_name.is_empty()
+        && cli.install_service.is_none()
+        && !cli.uninstall_service
+    {
+        eprintln!("--service-name pairs with --install-service/--uninstall-service");
+        std::process::exit(4);
+    }
+
     // the service name is baked into file paths — validate early so a
     // hostile/typo'd name errors by name instead of writing somewhere odd
     if !cli
