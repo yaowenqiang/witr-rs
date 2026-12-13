@@ -1727,8 +1727,15 @@ pub fn render_events_digest(rows: &[crate::DigestRow], p: &Painter) -> String {
         .max()
         .unwrap_or(8)
         .clamp(8, 28);
+    // the digest HOST cell strips scheme/token to bare host:port — the
+    // fleet boards' convention; csv/json keep the raw value
+    let host_disp = |r: &crate::DigestRow| crate::util::display_host(&r.host);
     let host_w = if fleet {
-        rows.iter().map(|r| r.host.len()).max().unwrap_or(4).clamp(4, 24)
+        rows.iter()
+            .map(|r| host_disp(r).len())
+            .max()
+            .unwrap_or(4)
+            .clamp(4, 24)
     } else {
         0
     };
@@ -1745,7 +1752,7 @@ pub fn render_events_digest(rows: &[crate::DigestRow], p: &Painter) -> String {
     for r in rows {
         let mut line = String::new();
         if fleet {
-            line.push_str(&format!("{:<host_w$}  ", r.host));
+            line.push_str(&format!("{:<host_w$}  ", host_disp(r)));
         }
         let mttr = r
             .mttr_secs
@@ -1810,7 +1817,13 @@ pub fn render_events_digest_markdown(rows: &[crate::DigestRow]) -> String {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {} | {} | {} | {} |",
-                r.host, r.signature, r.fires, r.recovers, r.open, mttr, last
+                crate::util::display_host(&r.host),
+                r.signature,
+                r.fires,
+                r.recovers,
+                r.open,
+                mttr,
+                last
             );
         } else {
             let _ = writeln!(
