@@ -45,8 +45,12 @@ fn user_config_check(path: &str, text: Option<&str>) -> DoctorCheck {
         Some(text) => {
             let (cfg, warnings) = crate::config::Config::parse(text);
             let armed = cfg.armed_sentinel_count();
+            let names = cfg.armed_sentinel_names().join(", ");
             let detail = if warnings.is_empty() {
-                format!("{path}: {armed} sentinel(s) armed from the user-global config")
+                format!(
+                    "{path}: {armed} sentinel(s) armed from the user-global config{}",
+                    if names.is_empty() { String::new() } else { format!(" ({names})") }
+                )
             } else {
                 format!(
                     "{path}: {armed} armed, {} unknown/skipped line(s) (warn-only here; a --config profile exits on them)",
@@ -69,8 +73,12 @@ fn config_profile_check_pair(path: &str, text: Option<&str>) -> DoctorCheck {
         Some(text) => {
             let (profile, warnings) = crate::config::Config::parse(text);
             let armed = crate::config::Config::armed_sentinel_count(&profile);
+            let names = profile.armed_sentinel_names().join(", ");
             let detail = if warnings.is_empty() {
-                format!("{path}: folds clean, {armed} sentinel(s) armed")
+                format!(
+                    "{path}: folds clean, {armed} sentinel(s) armed{}",
+                    if names.is_empty() { String::new() } else { format!(" ({names})") }
+                )
             } else {
                 format!(
                     "{path}: folds with {} skipped line(s) — global-config rules (unknown keys warn, they don't exit)",
@@ -409,6 +417,10 @@ mod tests {
         assert!(ok.ok);
         assert!(ok.detail.contains("folds clean"), "{}", ok.detail);
         assert!(ok.detail.contains("3 sentinel(s) armed"), "{}", ok.detail);
+        assert!(
+            ok.detail.contains("(alert-load, alert-service-cpu, alert-listen-change)"),
+            "{}", ok.detail
+        );
 
         // a typo'd key warns under global rules but still folds — the
         // skipped-line count renders

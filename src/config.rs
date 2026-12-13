@@ -162,6 +162,71 @@ impl Config {
         armed += self.alert_listen_change.unwrap_or(false) as usize;
         armed
     }
+    /// The armed sentinel threshold names (kebab flag names) — the
+    /// --doctor config check names them, not just counts.
+    pub fn armed_sentinel_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let f = |name: &'static str, v: Option<f64>, out: &mut Vec<&'static str>| {
+            if v.is_some() {
+                out.push(name);
+            }
+        };
+        let b = |name: &'static str, v: Option<bool>, out: &mut Vec<&'static str>| {
+            if v.unwrap_or(false) {
+                out.push(name);
+            }
+        };
+        let u = |name: &'static str, v: Option<u64>, out: &mut Vec<&'static str>| {
+            if v.is_some() {
+                out.push(name);
+            }
+        };
+        f("alert-cpu", self.alert_cpu, &mut out);
+        u("alert-mem", self.alert_mem, &mut out);
+        u("alert-fd", self.alert_fd, &mut out);
+        f("alert-io", self.alert_io, &mut out);
+        u("alert-conn", self.alert_conn, &mut out);
+        u("alert-threads", self.alert_threads, &mut out);
+        u("alert-net-per-proc", self.alert_net_per_proc, &mut out);
+        f("alert-deviation", self.alert_deviation, &mut out);
+        f("alert-load", self.alert_load, &mut out);
+        u("alert-mem-pct", self.alert_mem_pct, &mut out);
+        u("alert-mem-avail-mb", self.alert_mem_avail_mb, &mut out);
+        u("alert-swap-pct", self.alert_swap_pct, &mut out);
+        u("alert-count", self.alert_count.map(|v| v as u64), &mut out);
+        u("alert-disk", self.alert_disk, &mut out);
+        f("alert-disk-eta", self.alert_disk_eta, &mut out);
+        u("alert-inodes", self.alert_inodes, &mut out);
+        u("alert-gpu-mem-pct", self.alert_gpu_mem_pct, &mut out);
+        f("alert-deleted-gb", self.alert_deleted_gb, &mut out);
+        f("alert-mem-eta", self.alert_mem_eta, &mut out);
+        f("alert-disk-busy", self.alert_disk_busy, &mut out);
+        f("alert-temp", self.alert_temp, &mut out);
+        u("alert-zombies", self.alert_zombies, &mut out);
+        u("alert-dstate", self.alert_dstate, &mut out);
+        u("alert-failed-units", self.alert_failed_units, &mut out);
+        u("alert-net", self.alert_net, &mut out);
+        f("alert-psi", self.alert_psi, &mut out);
+        u("alert-retrans", self.alert_retrans, &mut out);
+        u("alert-nic-drop", self.alert_nic_drop, &mut out);
+        u("alert-oom", self.alert_oom, &mut out);
+        u("alert-service-mem", self.alert_service_mem, &mut out);
+        f("alert-service-cpu", self.alert_service_cpu, &mut out);
+        f("alert-service-io", self.alert_service_io, &mut out);
+        u("alert-service-conns", self.alert_service_conns, &mut out);
+        f("alert-container-cpu", self.alert_container_cpu, &mut out);
+        u("alert-container-mem-pct", self.alert_container_mem_pct, &mut out);
+        b("alert-container", self.alert_container, &mut out);
+        b("alert-exe-changed", self.alert_exe_changed, &mut out);
+        b("alert-new-remote", self.alert_new_remote, &mut out);
+        b("alert-listen-change", self.alert_listen_change, &mut out);
+        f("alert-timers-stale", self.alert_timers_stale, &mut out);
+        f("alert-leak", self.alert_leak, &mut out);
+        f("alert-fd-leak", self.alert_fd_leak, &mut out);
+        f("alert-thr-leak", self.alert_thr_leak, &mut out);
+        out
+    }
+
 
     /// User-level config path for the current platform (XDG respected on
     /// Linux). None when no base dir is resolvable.
@@ -648,6 +713,11 @@ mod tests {
         // the starter template is a menu — zero armed
         let (tmpl_cfg, _) = Config::parse(&Config::template());
         assert_eq!(tmpl_cfg.armed_sentinel_count(), 0);
+        // the names variant mirrors the count
+        let (cfg2, _) = Config::parse("alert_load = 4\nalert_service_conns = 200\n");
+        let names = cfg2.armed_sentinel_names();
+        assert_eq!(names.len(), cfg2.armed_sentinel_count());
+        assert!(names.contains(&"alert-load") && names.contains(&"alert-service-conns"));
     }
 
     #[test]
