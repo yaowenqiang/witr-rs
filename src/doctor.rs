@@ -40,6 +40,30 @@ fn probe_cmd(cmd: &str, args: &[&str]) -> (bool, String) {
 /// a probe failure IS the report, never an error.
 /// The `--config` profile check, pure over (path, file text) — the
 /// run_checks entry reads the file and calls this.
+fn user_config_check(path: &str, text: Option<&str>) -> DoctorCheck {
+    match text {
+        Some(text) => {
+            let (cfg, warnings) = crate::config::Config::parse(text);
+            let armed = cfg.armed_sentinel_count();
+            let detail = if warnings.is_empty() {
+                format!("{path}: {armed} sentinel(s) armed from the user-global config")
+            } else {
+                format!(
+                    "{path}: {armed} armed, {} unknown/skipped line(s) (warn-only here; a --config profile exits on them)",
+                    warnings.len()
+                )
+            };
+            check("user config", true, detail, "every --alert-* flag folds over these values")
+        }
+        None => check(
+            "user config",
+            true,
+            format!("{path}: no file — defaults only"),
+            "informational: --alert-* thresholds come from flags/--config alone",
+        ),
+    }
+}
+
 fn config_profile_check_pair(path: &str, text: Option<&str>) -> DoctorCheck {
     match text {
         Some(text) => {
@@ -77,6 +101,12 @@ pub fn run_checks(cli: Option<&crate::cli::Cli>) -> Vec<DoctorCheck> {
     // "did my profile actually do anything" answered at deploy time.
     // cli.form carries both --config FILE and --config=FILE shapes (the
     // env::args scan missed the equals form)
+    // the user-global config, always — "is my global config doing
+    // anything" is answered even without --config
+    if let Some(global_path) = crate::config::Config::path() {
+        let text = std::fs::read_to_string(&global_path).ok();
+        out.push(user_config_check(&global_path.display().to_string(), text.as_deref()));
+    }
     if let Some(path) = cli.and_then(|c| c.config.as_deref()) {
         let text = std::fs::read_to_string(path).ok();
         out.push(config_profile_check_pair(path, text.as_deref()));
@@ -350,6 +380,26 @@ mod tests {
     use super::*;
 
         #[test]
+    fn user_config_check_reports_armed_count_and_missing_file() {
+        let armed = user_config_check(
+            "/home/u/.config/witr-rs/config.toml",
+            Some("alert_load = 8\nalert_service_cpu = 75\n"),
+        );
+        assert!(armed.ok);
+        assert!(armed.detail.contains("2 sentinel(s) armed"), "{}", armed.detail);
+
+        // a typo'd line warns (global rules) but the armed count stands
+        let warned = user_config_check("/x.toml", Some("alert_load = 8\nalert_lod = 1\n"));
+        assert!(warned.detail.contains("1 unknown/skipped line(s)"), "{}", warned.detail);
+        assert!(warned.detail.contains("1 armed"), "{}", warned.detail);
+
+        // no file → informational, not a failure
+        let none = user_config_check("/none.toml", None);
+        assert!(none.ok);
+        assert!(none.detail.contains("no file — defaults only"), "{}", none.detail);
+    }
+
+    #[test]
     fn config_profile_check_reports_fold_armed_and_unreadable() {
         // clean fold: the armed count is the headline
         let ok = config_profile_check_pair(
