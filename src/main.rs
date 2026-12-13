@@ -10128,6 +10128,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert!(csv.starts_with("host,signature,fires,recovers,open,mttr_secs,last_fired_at"), "{csv}");
         let md = render::render_events_digest_markdown(&rows);
         assert!(md.starts_with("| HOST | SENTINEL |"), "{md}");
+        assert!(md.contains("LAST FIRE"), "{md}");
         assert!(
             render::render_events_digest(&[], &p).contains("no alert events"),
             "empty log renders the note"

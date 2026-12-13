@@ -1771,12 +1771,14 @@ pub fn render_events_digest(rows: &[crate::DigestRow], p: &Painter) -> String {
 
 /// `--events-digest --csv`: raw tallies.
 pub fn render_events_digest_csv(rows: &[crate::DigestRow]) -> String {
-    let mut out = String::from("host,signature,fires,recovers,open,mttr_secs,last_fired_at\n");
+    let mut out = String::from(
+        "host,signature,fires,recovers,open,mttr_secs,last_fired_at,last_detail\n",
+    );
     for r in rows {
         let f = |v: Option<f64>| v.map(|x| format!("{x:.0}")).unwrap_or_default();
         let a = |v: Option<i64>| v.map(|x| x.to_string()).unwrap_or_default();
         out.push_str(&format!(
-            "{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{}\n",
             csv_field(&r.host),
             csv_field(&r.signature),
             r.fires,
@@ -1784,6 +1786,7 @@ pub fn render_events_digest_csv(rows: &[crate::DigestRow]) -> String {
             r.open,
             f(r.mttr_secs),
             a(r.last_fired_at),
+            csv_field(r.last_detail.as_deref().unwrap_or_default()),
         ));
     }
     out
@@ -1793,23 +1796,28 @@ pub fn render_events_digest_csv(rows: &[crate::DigestRow]) -> String {
 pub fn render_events_digest_markdown(rows: &[crate::DigestRow]) -> String {
     let fleet = rows.iter().any(|r| !r.host.is_empty());
     let mut out = String::from(if fleet {
-        "| HOST | SENTINEL | FIRES | RECOVERS | OPEN | MTTR |\n|---|---|---|---|---|---|\n"
+        "| HOST | SENTINEL | FIRES | RECOVERS | OPEN | MTTR | LAST FIRE |\n|---|---|---|---|---|---|---|\n"
     } else {
-        "| SENTINEL | FIRES | RECOVERS | OPEN | MTTR |\n|---|---|---|---|---|\n"
+        "| SENTINEL | FIRES | RECOVERS | OPEN | MTTR | LAST FIRE |\n|---|---|---|---|---|---|\n"
     });
     for r in rows {
         let mttr = r
             .mttr_secs
             .map(|s| crate::util::fmt_age(s as i64))
             .unwrap_or_else(|| "-".into());
+        let last = r.last_fired_at.map(fmt_time).unwrap_or_else(|| "-".into());
         if fleet {
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {} | {} |",
-                r.host, r.signature, r.fires, r.recovers, r.open, mttr
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                r.host, r.signature, r.fires, r.recovers, r.open, mttr, last
             );
         } else {
-            let _ = writeln!(out, "| {} | {} | {} | {} | {} |", r.signature, r.fires, r.recovers, r.open, mttr);
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} |",
+                r.signature, r.fires, r.recovers, r.open, mttr, last
+            );
         }
     }
     out
