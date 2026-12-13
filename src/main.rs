@@ -339,6 +339,12 @@ fn service_flag_args(cli: &Cli, pre: &Cli) -> Vec<String> {
         a.push("--config".into());
         a.push(path.clone());
     }
+    // a fleet watchdog: the peers ride into the unit (--remote's
+    // Vec<String> bakes one flag per base, the same shape the CLI takes)
+    for base in &cli.remote {
+        a.push("--remote".into());
+        a.push(base.clone());
+    }
     if let Some(secs) = cli.watch {
         a.push("--watch".into());
         a.push(secs.max(1).to_string());
@@ -7462,14 +7468,6 @@ fn main() {
     // With -i the TUI takes over instead: its Services tab renders the
     // fleet's merged unit table (the remote_mode services board in the
     // interface)
-    if !cli.remote.is_empty() && !cli.interactive {
-        remote_mode(&cli.remote.clone(), &cli, no_color);
-        std::process::exit(0);
-    }
-
-    // --uninstall-service: the symmetric face — stop/disable/delete the
-    // default-path service, best-effort on every step, reporting what
-    // actually happened. Custom-path installs: delete that file manually.
     if cli.uninstall_service {
         if cli.install_service.is_some() {
             eprintln!("--uninstall-service removes the default-path service; --install-service writes one — separate runs");
@@ -7537,9 +7535,7 @@ fn main() {
         std::process::exit(0);
     }
 
-    // --install-service: write the current flags as a service definition
-    // and best-effort register it — a standalone mode (the point is to
-    // persist what you just proved out interactively)
+
     if cli.install_service.is_some() {
         let armed = cli.config.is_some()
             || cli.watch.is_some()
@@ -7610,6 +7606,15 @@ fn main() {
         }
         std::process::exit(0);
     }
+
+    if !cli.remote.is_empty() && !cli.interactive {
+        remote_mode(&cli.remote.clone(), &cli, no_color);
+        std::process::exit(0);
+    }
+
+    // --uninstall-service: the symmetric face — stop/disable/delete the
+    // default-path service, best-effort on every step, reporting what
+    // actually happened. Custom-path installs: delete that file manually.
 
     // Keep the recent processes only (listing mode + --watch).
     let recent_only = |procs: Vec<Process>| -> Vec<Process> {
