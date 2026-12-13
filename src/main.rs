@@ -4680,6 +4680,10 @@ fn expand_input_one(pattern: &str, flag: &str) -> Result<String, String> {
 }
 
 pub(crate) fn expand_input_pattern(pattern: &str) -> Result<Vec<String>, String> {
+    // "-" is the stdin convention — the caller reads the stream itself
+    if pattern == "-" {
+        return Ok(vec![pattern.to_string()]);
+    }
     if !pattern.contains('*') && !pattern.contains('?') && !pattern.contains('[') {
         return Ok(vec![pattern.to_string()]);
     }
@@ -6427,13 +6431,26 @@ fn main() {
         }
         let mut text = String::new();
         for path in &paths {
-            match std::fs::read_to_string(path) {
-                Ok(t) => text.push_str(&t),
-                Err(e) => {
-                    eprintln!("--events-digest {path}: {e}");
-                    std::process::exit(5);
+            let body = if path == "-" {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                match std::io::stdin().read_to_string(&mut buf) {
+                    Ok(_) => buf,
+                    Err(e) => {
+                        eprintln!("--events-digest -: {e}");
+                        std::process::exit(5);
+                    }
                 }
-            }
+            } else {
+                match std::fs::read_to_string(path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("--events-digest {path}: {e}");
+                        std::process::exit(5);
+                    }
+                }
+            };
+            text.push_str(&body);
         }
         let since = since_secs
             .map(|s| util::now_unix() - s as i64)
@@ -6825,13 +6842,26 @@ fn main() {
         };
         let mut text = String::new();
         for ap in &agg_paths {
-            match std::fs::read_to_string(ap) {
-                Ok(t) => text.push_str(&t),
-                Err(e) => {
-                    eprintln!("--agg {ap}: {e}");
-                    std::process::exit(5);
+            let body = if ap == "-" {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                match std::io::stdin().read_to_string(&mut buf) {
+                    Ok(_) => buf,
+                    Err(e) => {
+                        eprintln!("--agg -: {e}");
+                        std::process::exit(5);
+                    }
                 }
-            }
+            } else {
+                match std::fs::read_to_string(ap) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("--agg {ap}: {e}");
+                        std::process::exit(5);
+                    }
+                }
+            };
+            text.push_str(&body);
         }
         // --since slices every board's input to the recent window
         let cutoff = since_secs.map(|s| util::now_unix() - s as i64);
