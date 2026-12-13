@@ -3882,6 +3882,19 @@ pub fn sentinel_signature(name: &str, detail: &str) -> &'static str {
         "load"
     } else if m("ram") || has("mem_pct") {
         "machine memory"
+    } else if m("visible processes") || has("process count") || has("visible processes") {
+        "process count"
+    } else if m("swap") || has("swap back") {
+        "swap"
+    } else if m("memavailable") || has("memory avail") {
+        "memory floor"
+    } else if m("disk filling fast") || has("memory draining") || has("memory trend") {
+        // the two countdown sentinels — eta firing and its recovery edge
+        if m("disk filling fast") {
+            "disk eta"
+        } else {
+            "memory eta"
+        }
     } else if m("inodes") {
         "inodes"
     } else if m("disk io") {
@@ -4352,6 +4365,27 @@ mod tests {
             sentinel_signature("claude", "fds 4096 above 2048"),
             "process fds"
         );
+        // the 1.3.26 mechanical audit's five misfiled firing formats
+        assert_eq!(sys("5 visible processes above 500 for 15s"), "process count");
+        assert_eq!(sys("swap 85% above 80% for 15s"), "swap");
+        assert_eq!(
+            sys("MemAvailable 120 MB below 200 MB floor for 15s"),
+            "memory floor"
+        );
+        assert_eq!(
+            sys("disk filling fast: / (under the 4h line) for 15s"),
+            "disk eta"
+        );
+        assert_eq!(
+            sys("memory draining fast: 120MB available — 10 MB/h → exhausted in 12h"),
+            "memory eta"
+        );
+        // their recovery edges pair under the same signatures
+        assert_eq!(sys("process count back under 500"), "process count");
+        assert_eq!(sys("swap back under 80%"), "swap");
+        assert_eq!(sys("memory avail back above 200 MB"), "memory floor");
+        assert_eq!(sys("memory trend no longer heading under 4.0h"), "memory eta");
+
         // unknown vocabulary lands in the catch-all, never misfiled
         assert_eq!(sys("something entirely new"), "other");
     }
