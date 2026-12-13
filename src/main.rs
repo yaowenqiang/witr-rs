@@ -531,37 +531,37 @@ fn schtasks_xml(exe: &str, args: &[String]) -> String {
 }
 
 /// Where the service definition lands when --install-service gets no path.
-fn service_default_path() -> Option<std::path::PathBuf> {
+fn service_default_path(name: &str) -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))?;
     let home = std::path::PathBuf::from(home);
     if cfg!(target_os = "macos") {
-        Some(home.join("Library/LaunchAgents/com.witr-rs.watchdog.plist"))
+        Some(home.join(format!("Library/LaunchAgents/com.witr-rs.{name}.plist")))
     } else if cfg!(target_os = "linux") {
-        Some(home.join(".config/systemd/user/witr-rs.service"))
+        Some(home.join(format!(".config/systemd/user/{name}.service")))
     } else {
-        Some(home.join("witr-rs-task.xml"))
+        Some(home.join(format!("{name}-task.xml")))
     }
 }
 
 /// Best-effort registration after the definition file is written. Never
 /// fatal: the printed hint is the source of truth when the manager isn't
 /// reachable (rootless CI, no systemd session bus…).
-fn service_register(path: &std::path::Path) {
+fn service_register(path: &std::path::Path, name: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .status();
         let ok = std::process::Command::new("systemctl")
-            .args(["--user", "enable", "--now", "witr-rs.service"])
+            .args(["--user", "enable", "--now", &format!("{name}.service")])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         if ok {
-            crate::write_out("registered: systemctl --user enable --now witr-rs.service");
+            crate::write_out(&format!("registered: systemctl --user enable --now {name}.service"));
         } else {
-            service_register_hint(path);
+            service_register_hint(path, name);
         }
     }
     #[cfg(target_os = "macos")]
@@ -575,20 +575,22 @@ fn service_register(path: &std::path::Path) {
         if ok {
             crate::write_out("registered: launchctl load (starts now, at every login)");
         } else {
-            service_register_hint(path);
+            service_register_hint(path, name);
         }
     }
     #[cfg(target_os = "windows")]
-    service_register_hint(path);
+    service_register_hint(path, name);
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    service_register_hint(path);
+    service_register_hint(path, name);
 }
 
 /// The manual registration command — printed when registration didn't
 /// run (custom --install-service path) or didn't succeed.
-fn service_register_hint(path: &std::path::Path) {
+fn service_register_hint(path: &std::path::Path, name: &str) {
     if cfg!(target_os = "linux") {
-        crate::write_out("register manually: systemctl --user daemon-reload && systemctl --user enable --now witr-rs.service");
+        crate::write_out(&format!(
+            "register manually: systemctl --user daemon-reload && systemctl --user enable --now {name}.service"
+        ));
     } else if cfg!(target_os = "macos") {
         crate::write_out(&format!(
             "register manually: launchctl load {}",
@@ -596,7 +598,7 @@ fn service_register_hint(path: &std::path::Path) {
         ));
     } else {
         crate::write_out(&format!(
-            "register manually (admin): schtasks /Create /TN witr-rs /XML \"{}\"",
+            "register manually (admin): schtasks /Create /TN {name} /XML \"{}\"",
             path.display()
         ));
     }
@@ -7483,7 +7485,8 @@ fn main() {
             eprintln!("--uninstall-service removes the default-path service; --install-service writes one — separate runs");
             std::process::exit(4);
         }
-        let path = service_default_path().unwrap_or_else(|| {
+        let name = cli.service_name.clone();
+        let path = service_default_path(&name).unwrap_or_else(|| {
             eprintln!("--uninstall-service: no home directory known");
             std::process::exit(4);
         });
@@ -7495,7 +7498,7 @@ fn main() {
             // confusing manager failure before the honest "not installed"
             if path.exists() {
                 let stopped = std::process::Command::new("systemctl")
-                    .args(["--user", "disable", "--now", "witr-rs.service"])
+                    .args(["--user", "disable", "--now", &format!("{name}.service")])
                     .status()
                     .map(|s| s.success())
                     .unwrap_or(false);
@@ -7520,9 +7523,9 @@ fn main() {
             });
         }
         #[cfg(target_os = "windows")]
-        notes.push(
-            "remove the scheduled task manually (admin): schtasks /Delete /TN witr-rs /F".into(),
-        );
+        notes.push(format!(
+            "remove the scheduled task manually (admin): schtasks /Delete /TN {name} /F"
+        ));
         match std::fs::remove_file(&path) {
             Ok(()) => notes.push(format!("removed {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -7589,7 +7592,7 @@ fn main() {
         let explicit = cli.install_service.as_deref().filter(|s| !s.is_empty());
         let path = explicit
             .map(std::path::PathBuf::from)
-            .or_else(service_default_path)
+            .or_else(|| service_default_path(&cli.service_name))
             .unwrap_or_else(|| {
                 eprintln!("--install-service: no home directory known; give an explicit path");
                 std::process::exit(4);
@@ -7604,9 +7607,9 @@ fn main() {
                 // a custom path means "just write the file" — auto-register
                 // only the default install so staging elsewhere stays inert
                 if explicit.is_none() {
-                    service_register(&path);
+                    service_register(&path, &cli.service_name);
                 } else {
-                    service_register_hint(&path);
+                    service_register_hint(&path, &cli.service_name);
                 }
             }
             Err(e) => {

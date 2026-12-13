@@ -1387,6 +1387,17 @@ pub struct Cli {
     pub uninstall_service: bool,
 
     #[arg(
+        long = "service-name",
+        value_name = "NAME",
+        default_value = "witr-rs",
+        help = t(
+            "看门狗服务名(--install-service / --uninstall-service 使用):单元文件/launchd 标签/schtasks 任务名都随名派生——装多个看门狗(不同画像各盯各的)互不覆盖,如 --service-name edge-watch --config edge.toml --install-service",
+            "The watchdog service name (used by --install-service / --uninstall-service): the unit file, launchd label and schtasks task derive from it — install several watchdogs (different profiles watching different things) without clobbering, e.g. --service-name edge-watch --config edge.toml --install-service"
+        )
+    )]
+    pub service_name: String,
+
+    #[arg(
         long = "audit",
         value_name = "CMD",
         help = t(
