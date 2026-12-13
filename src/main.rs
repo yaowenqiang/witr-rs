@@ -6511,11 +6511,22 @@ fn main() {
             }
             let mut merged: Vec<history::TuiEvent> = Vec::new();
             for rp in &paths {
-                match history::load_events_log(rp) {
-                    Ok(mut events) => merged.append(&mut events),
-                    Err(e) => {
-                        eprintln!("--replay {rp}: {e}");
+                if rp == "-" {
+                    // "-" reads the events-log JSONL from stdin
+                    use std::io::Read as _;
+                    let mut buf = String::new();
+                    if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                        eprintln!("--replay -: {e}");
                         std::process::exit(5);
+                    }
+                    merged.extend(parse_events_jsonl(&buf));
+                } else {
+                    match history::load_events_log(rp) {
+                        Ok(mut events) => merged.append(&mut events),
+                        Err(e) => {
+                            eprintln!("--replay {rp}: {e}");
+                            std::process::exit(5);
+                        }
                     }
                 }
             }
