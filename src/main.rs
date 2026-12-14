@@ -7539,8 +7539,9 @@ fn main() {
     }
 
     // --service-name only means something to install/uninstall — the
-    // default browse mode would silently ignore it
-    if !cli.service_name.is_empty()
+    // default browse mode would silently ignore it. The default name
+    // ("witr-rs") passes: it's the value the install flow uses anyway
+    if cli.service_name != "witr-rs"
         && cli.install_service.is_none()
         && !cli.uninstall_service
     {
@@ -8020,11 +8021,28 @@ fn main() {
                 std::process::exit(5);
             }
         };
-        let baseline = match snapshot::load_baseline(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("--baseline {path}: {e}");
-                std::process::exit(4);
+        // "-" reads the baseline JSON from stdin (the pipe-native form)
+        let baseline = if path == "-" {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("--baseline -: {e}");
+                std::process::exit(5);
+            }
+            match snapshot::load_baseline_from(&buf) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("--baseline -: {e}");
+                    std::process::exit(5);
+                }
+            }
+        } else {
+            match snapshot::load_baseline(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("--baseline {path}: {e}");
+                    std::process::exit(5);
+                }
             }
         };
         let now_services: Vec<String> = platform::enumerate_services()

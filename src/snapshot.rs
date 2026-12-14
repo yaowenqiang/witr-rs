@@ -121,9 +121,13 @@ pub fn save(path: &str, procs: &[Process], listeners: &[Listener]) -> std::io::R
 /// v1 or for snapshots taken without `--snap --sockets`).
 pub fn load(path: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    load_from(&raw)
+}
+
+fn load_from(raw: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
     if raw.trim_start().starts_with('[') {
-        let procs: Vec<Process> = serde_json::from_str(&raw)
-            .map_err(|e| format!("{path}: invalid snapshot JSON: {e}"))?;
+        let procs: Vec<Process> = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid snapshot JSON: {e}"))?;
         return Ok((procs, Vec::new()));
     }
     #[derive(serde::Deserialize)]
@@ -133,7 +137,7 @@ pub fn load(path: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
         listeners: Vec<Listener>,
     }
     let snap: Snap =
-        serde_json::from_str(&raw).map_err(|e| format!("{path}: invalid snapshot JSON: {e}"))?;
+        serde_json::from_str(raw).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
     Ok((snap.processes, snap.listeners))
 }
 
@@ -168,9 +172,15 @@ pub type Baseline = (Vec<Process>, Vec<Listener>, Vec<String>);
 pub fn load_baseline(
     path: &str,
 ) -> Result<Baseline, String> {
-    let (procs, listeners) = load(path)?;
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let services: Vec<String> = serde_json::from_str::<serde_json::Value>(&raw)
+    load_baseline_from(&raw)
+}
+
+/// Parse a baseline from its JSON text — the `--baseline -` stdin
+/// form's entry point.
+pub fn load_baseline_from(raw: &str) -> Result<Baseline, String> {
+    let (procs, listeners) = load_from(raw)?;
+    let services: Vec<String> = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
         .and_then(|v| {
             v.get("services").and_then(|s| s.as_array()).map(|a| {
