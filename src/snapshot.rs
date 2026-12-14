@@ -106,14 +106,18 @@ pub fn to_listeners(sockets: &[crate::model::Socket], procs: &[Process]) -> Vec<
 }
 
 pub fn save(path: &str, procs: &[Process], listeners: &[Listener]) -> std::io::Result<()> {
+    std::fs::write(path, save_to_string(procs, listeners))
+}
+
+/// The snapshot JSON as text — the `--snap -` stdout form's payload.
+pub fn save_to_string(procs: &[Process], listeners: &[Listener]) -> String {
     let doc = serde_json::json!({
         "snapshot_version": SNAPSHOT_VERSION,
         "saved_at": crate::util::now_unix(),
         "processes": procs,
         "listeners": listeners,
     });
-    let json = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into());
-    std::fs::write(path, json)
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
 }
 
 /// Loads both shapes: the v1 bare array (no listeners recorded) and the v2
@@ -124,7 +128,7 @@ pub fn load(path: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
     load_from(&raw)
 }
 
-fn load_from(raw: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
+pub fn load_from(raw: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
     if raw.trim_start().starts_with('[') {
         let procs: Vec<Process> = serde_json::from_str(raw)
             .map_err(|e| format!("invalid snapshot JSON: {e}"))?;

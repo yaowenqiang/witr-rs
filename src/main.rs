@@ -7333,6 +7333,10 @@ fn main() {
                         std::process::exit(5);
                     }
                 }
+            } else if path == "-" {
+                // "-" writes the snapshot JSON to stdout — pipe it to a
+                // peer or a file; --diff - reads the same shape back
+                write_out(&snapshot::save_to_string(&procs, &listeners));
             } else if let Err(e) = snapshot::save(path, &procs, &listeners) {
                 eprintln!("--snap {path}: {e}");
                 std::process::exit(5);
@@ -7347,19 +7351,35 @@ fn main() {
             std::process::exit(0);
         }
         let raw_ref = cli.diff.as_deref().unwrap_or_default();
+        // "-" reads the old snapshot from stdin (the pipe-native pair for
+        // --snap -)
+        let stdin_snapshot = raw_ref == "-";
         let resolved = match snapshot::resolve_ref(raw_ref) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("--diff {raw_ref}: {e}");
-                std::process::exit(4);
-            }
+            Ok(p) if !stdin_snapshot => p,
+            _ => std::path::PathBuf::from("(stdin)"),
         };
         let path = resolved.to_string_lossy().into_owned();
-        let (old, old_listeners) = match snapshot::load(&path) {
-            Ok(pair) => pair,
-            Err(e) => {
-                eprintln!("--diff {path}: {e}");
-                std::process::exit(4);
+        let (old, old_listeners) = if stdin_snapshot {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("--diff -: {e}");
+                std::process::exit(5);
+            }
+            match snapshot::load_from(&buf) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("--diff -: {e}");
+                    std::process::exit(5);
+                }
+            }
+        } else {
+            match snapshot::load(&path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("--diff {path}: {e}");
+                    std::process::exit(4);
+                }
             }
         };
         let mut entries = snapshot::diff(&old, &procs);
