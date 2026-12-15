@@ -155,6 +155,16 @@ pub fn save_baseline(
     listeners: &[Listener],
     services: &[String],
 ) -> std::io::Result<()> {
+    std::fs::write(path, save_baseline_to_string(procs, listeners, services))
+}
+
+/// The baseline JSON as text — the `--baseline-save -` stdout form's
+/// payload.
+pub fn save_baseline_to_string(
+    procs: &[Process],
+    listeners: &[Listener],
+    services: &[String],
+) -> String {
     let doc = serde_json::json!({
         "snapshot_version": 3,
         "saved_at": crate::util::now_unix(),
@@ -162,8 +172,7 @@ pub fn save_baseline(
         "listeners": listeners,
         "services": services,
     });
-    let json = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into());
-    std::fs::write(path, json)
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into())
 }
 
 /// A loaded baseline: the process table, the listener set and the service

@@ -8001,6 +8001,14 @@ fn main() {
             .iter()
             .map(|s| s.name.clone())
             .collect();
+        if path == "-" {
+            // "-" writes the baseline JSON to stdout — the save side of
+            // the --baseline - pipe pair
+            write_out(&snapshot::save_baseline_to_string(
+                &procs, &listeners, &services,
+            ));
+            std::process::exit(0);
+        }
         match snapshot::save_baseline(path, &procs, &listeners, &services) {
             Ok(()) => write_out(&format!(
                 "baseline saved: {} identities · {} listener(s){} · {} service(s) → {path}",
