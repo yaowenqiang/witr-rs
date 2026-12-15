@@ -6404,6 +6404,14 @@ fn main() {
     // --replay: load a recorded --events-log JSONL — either to digest it
     // (`--since`, works piped) or to open the TUI on the Events tab (live
     // sampling continues on top of the imported history)
+    // stdin ('-') can feed only one of --agg / --compare: two '-'
+    // arguments would race for the same stream (the first read drains
+    // it, the second renders an empty board)
+    if cli.agg.as_deref() == Some("-") && cli.compare.as_deref() == Some("-") {
+        eprintln!("--agg - and --compare - both read stdin; give one of them a file");
+        std::process::exit(4);
+    }
+
     // --events-digest FILE: the sentinel health check — tally the alerts
     // in an events log, ranked by fire count. A no-target standalone.
     if !cli.events_digest.is_empty() {
