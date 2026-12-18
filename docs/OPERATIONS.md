@@ -68,7 +68,12 @@ job. Two failure shapes have occurred:
    tag-push transient failure ("failed to push some refs") just retries.
 2. **macOS runner cancellations** (x86_64/aarch64-apple-darwin builds
    cancelled mid-run): publish is skipped, release fails. Same
-   delete-and-re-push recovery.
+   delete-and-re-push recovery — but during capacity-saturation windows
+   (evenings US time) the Apple runners cancel **consecutively**: three
+   immediate retries in a row all failed the same way before one
+   succeeded. Wait at least ten minutes before retrying, and expect to
+   repeat the delete/re-push cycle a few times. The other four builds
+   always succeed, so the tag content itself is never in question.
 
 After any rerun, verify from the releases API (not the runs list):
 
