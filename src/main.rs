@@ -6498,7 +6498,22 @@ fn main() {
         } else if cli.markdown {
             write_out(&render::render_events_digest_markdown(&rows));
         } else {
-            write_out(&render::render_events_digest(&rows, &painter));
+            // the orientation line: sources, alert-event count, window
+            // (from the merged lines — events-digest already walked them)
+            let stamps: Vec<i64> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter_map(|v| v.get("at_unix").and_then(|a| a.as_i64()))
+                .collect();
+            let ticks = stamps.len();
+            let source = cli.events_digest.join(" + ");
+            let from = stamps.iter().cloned().reduce(i64::min).unwrap_or(0);
+            let to = stamps.iter().cloned().reduce(i64::max).unwrap_or(0);
+            write_out(&render::render_events_digest(
+                &rows,
+                &painter,
+                Some((source.as_str(), ticks, from, to)),
+            ));
         }
         std::process::exit(0);
     }
@@ -10291,7 +10306,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // renders: the fleet board carries HOST; csv is flat
         let rows = events_digest(&text, 0);
         let p = render::Painter::new(false);
-        let text_out = render::render_events_digest(&rows, &p);
+        let text_out = render::render_events_digest(&rows, &p, None);
         assert!(text_out.contains("SENTINEL") && text_out.contains("MTTR"), "{text_out}");
         assert!(text_out.contains("HOST"), "{text_out}");
         let csv = render::render_events_digest_csv(&rows);
@@ -10299,8 +10314,17 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_events_digest_markdown(&rows);
         assert!(md.starts_with("| HOST | SENTINEL |"), "{md}");
         assert!(md.contains("LAST FIRE"), "{md}");
+        // the header orientation line
+        let p = render::Painter::new(false);
+        let text_out = render::render_events_digest(
+            &rows,
+            &p,
+            Some(("logs/*.jsonl", 3, 1000, 1400)),
+        );
+        assert!(text_out.contains("events digest · logs/*.jsonl"), "{text_out}");
+        assert!(text_out.contains("3 alert event(s)"), "{text_out}");
         assert!(
-            render::render_events_digest(&[], &p).contains("no alert events"),
+            render::render_events_digest(&[], &p, None).contains("no alert events"),
             "empty log renders the note"
         );
     }

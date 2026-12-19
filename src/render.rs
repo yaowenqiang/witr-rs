@@ -1716,9 +1716,35 @@ pub fn render_service_conns_markdown(rows: &[ServiceConnRow]) -> String {
 
 /// The `--events-digest` board: which sentinel is screaming, which is
 /// asleep — fires, recovery rate, MTTR, last seen.
-pub fn render_events_digest(rows: &[crate::DigestRow], p: &Painter) -> String {
+pub fn render_events_digest(
+    rows: &[crate::DigestRow],
+    p: &Painter,
+    header: Option<(&str, usize, i64, i64)>,
+) -> String {
+    let mut out = String::new();
+    // the orientation line first: sources, alert-event count, window —
+    // the same shape the --agg and --sys boards lead with
+    if let Some((source, ticks, from, to)) = header {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!(
+                "events digest · {source} · {ticks} alert event(s) · window {} → {}",
+                if from > 0 { fmt_time(from) } else { "?".to_string() },
+                if to > 0 { fmt_time(to) } else { "?".to_string() }
+            ))
+        );
+    }
     if rows.is_empty() {
-        return "no alert events in this log — either a quiet watch or no watch at all\n".to_string();
+        if header.is_none() {
+            return "no alert events in this log — either a quiet watch or no watch at all\n".to_string();
+        }
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim("no alert events in the requested window")
+        );
+        return out;
     }
     let fleet = rows.iter().any(|r| !r.host.is_empty());
     let sig_w = rows
@@ -1739,29 +1765,25 @@ pub fn render_events_digest(rows: &[crate::DigestRow], p: &Painter) -> String {
     } else {
         0
     };
-    let mut out = String::new();
     let mut head = String::new();
     if fleet {
         head.push_str(&format!("{:<host_w$}  ", "HOST"));
     }
     head.push_str(&format!(
         "{:<sig_w$}  {:>5}  {:>8}  {:>7}  {:>9}  {}",
-        "SENTINEL", "Fires", "Recovers", "Open", "MTTR", "LAST FIRE"
+        "SENTINEL", "FIRES", "RECOVERS", "OPEN", "MTTR", "LAST FIRE"
     ));
-    let _ = writeln!(out, "{head}");
+    let _ = writeln!(out, "{}", p.dim(&head));
     for r in rows {
-        let mut line = String::new();
-        if fleet {
-            line.push_str(&format!("{:<host_w$}  ", host_disp(r)));
-        }
         let mttr = r
             .mttr_secs
             .map(|s| crate::util::fmt_age(s as i64))
             .unwrap_or_else(|| "-".into());
-        let last = r
-            .last_fired_at
-            .map(fmt_time)
-            .unwrap_or_else(|| "-".into());
+        let last = r.last_fired_at.map(fmt_time).unwrap_or_else(|| "-".into());
+        let mut line = String::new();
+        if fleet {
+            line.push_str(&format!("{:<host_w$}  ", host_disp(r)));
+        }
         line.push_str(&format!(
             "{:<sig_w$}  {:>5}  {:>8}  {:>7}  {:>9}  {}",
             p.bold(&r.signature),
@@ -1771,7 +1793,7 @@ pub fn render_events_digest(rows: &[crate::DigestRow], p: &Painter) -> String {
             mttr,
             last,
         ));
-        let _ = writeln!(out, "{line}");
+        let _ = writeln!(out, "{}", line);
     }
     out
 }
