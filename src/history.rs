@@ -2768,10 +2768,13 @@ const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
 const PRUNE_AFTER: Duration = Duration::from_secs(10 * 60);
 pub(crate) const SPARK_LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// Leak suspicion: RSS up at least this many MB across this many trailing
-/// samples, rising at least this fraction of the time.
-const LEAK_SAMPLES: usize = 60; // ~5 min at the 3s TUI refresh
-const LEAK_MB: f64 = 20.0;
-const LEAK_FRACTION: f64 = 0.7;
+/// samples, rising at least this fraction of the time. `pub(crate)` so
+/// the recording replay judges with the exact numbers the live sentinel
+/// uses — one vocabulary, no drift.
+pub(crate) const LEAK_SAMPLES: usize = 60; // ~5 min at the 3s TUI refresh
+pub(crate) const LEAK_MIN_SAMPLES: usize = 8;
+pub(crate) const LEAK_MB: f64 = 20.0;
+pub(crate) const LEAK_FRACTION: f64 = 0.7;
 /// FD leak suspicion: same shape, on the open-descriptor count. Growth is
 /// in fds (a socket-per-request service that never closes them climbs
 /// steadily; a healthy one oscillates).
@@ -3591,7 +3594,7 @@ impl History {
     ) -> Option<(f64, String)> {
         let dq = self.mem_big.get(&pid)?;
         let tail_len = dq.len().min(LEAK_SAMPLES);
-        if tail_len < 8 {
+        if tail_len < LEAK_MIN_SAMPLES {
             return None;
         }
         let start = dq.len() - tail_len;
