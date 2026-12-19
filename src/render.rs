@@ -1272,11 +1272,27 @@ pub fn render_user_agg_markdown(rows: &[crate::UserAgg]) -> String {
 /// found, chronological. Episodes that never filled the arming window
 /// say so — a spike the live watchdog would have slept through is still
 /// worth seeing, but it must not read like an alert.
-pub fn render_replay_check(episodes: &[crate::ReplayEpisode], p: &Painter) -> String {
-    if episodes.is_empty() {
-        return "clean — no sentinel crossed its line in this recording\n".to_string();
-    }
+pub fn render_replay_check(
+    episodes: &[crate::ReplayEpisode],
+    p: &Painter,
+    header: Option<(&str, usize)>,
+) -> String {
     let mut out = String::new();
+    // the orientation line: source, ticks walked, excursions found — the
+    // same shape every --agg board leads with
+    if let Some((source, ticks)) = header {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!(
+                "sentinel replay · {source} · {ticks} ticks · {} excursion(s)",
+                episodes.len()
+            ))
+        );
+    }
+    if episodes.is_empty() {
+        return out + "clean — no sentinel crossed its line in this recording\n";
+    }
     for e in episodes {
         // units follow the sentinel: eta reads in hours, net's peak is
         // stored MB/s, mem a percent, the rest plain counts
@@ -1310,11 +1326,16 @@ pub fn render_replay_check(episodes: &[crate::ReplayEpisode], p: &Painter) -> St
 
 /// The `--agg --sys` board: one row per metric, mean/peak/integral —
 /// "what did this machine's hour look like" in one screen.
-pub fn render_machine_window(w: &crate::MachineWindow, p: &Painter) -> String {
+pub fn render_machine_window(
+    w: &crate::MachineWindow,
+    p: &Painter,
+    source: Option<&str>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "machine window · {} ticks{}{}",
+        "machine window{} · {} ticks{}{}",
+        source.map(|s| format!(" · {s}")).unwrap_or_default(),
         w.ticks,
         w.from.map(|f| format!(" · from {}", fmt_time(f))).unwrap_or_default(),
         w.to.map(|t| format!(" · to {}", fmt_time(t))).unwrap_or_default(),
@@ -1513,9 +1534,24 @@ fn diff_cell_io(pair: (Option<f64>, Option<f64>)) -> String {
 
 /// The `--agg --compare` board: two windows side by side, |Δ|-ranked,
 /// NEW and GONE named instead of implied by dashes.
-pub fn render_compare(rows: &[crate::DiffRow], p: &Painter) -> String {
+pub fn render_compare(
+    rows: &[crate::DiffRow],
+    p: &Painter,
+    header: Option<(&str, &str, &str, bool)>,
+) -> String {
+    let mut out = String::new();
+    // the orientation line: both windows, the ranking metric, the fold
+    // shape — a compare board without its two sources is unjudgeable
+    if let Some((this, base, metric, by_user)) = header {
+        let shape = if by_user { "compare by user" } else { "compare" };
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!("{shape} · {this} vs {base} · ranked by {metric}"))
+        );
+    }
     if rows.is_empty() {
-        return "nothing to compare — one of the recordings had no process rows\n".to_string();
+        return out + "nothing to compare — one of the recordings had no process rows\n";
     }
     let key_w = rows
         .iter()
@@ -1523,7 +1559,6 @@ pub fn render_compare(rows: &[crate::DiffRow], p: &Painter) -> String {
         .max()
         .unwrap_or(4)
         .clamp(4, 40);
-    let mut out = String::new();
     let _ = writeln!(
         out,
         "{:<key_w$}  {:>5}  {:>15}  {:>13}  {:>13}",

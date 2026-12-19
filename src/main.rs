@@ -6963,7 +6963,11 @@ fn main() {
             } else {
                 let painter =
                     render::Painter::new(!no_color && std::io::stdout().is_terminal());
-                write_out(&render::render_replay_check(&episodes, &painter));
+                write_out(&render::render_replay_check(
+                    &episodes,
+                    &painter,
+                    Some((path.as_str(), points.len())),
+                ));
             }
             if !not_judgeable.is_empty() {
                 eprintln!(
@@ -7004,7 +7008,7 @@ fn main() {
             } else {
                 let painter =
                     render::Painter::new(!no_color && std::io::stdout().is_terminal());
-                write_out(&render::render_machine_window(&w, &painter));
+                write_out(&render::render_machine_window(&w, &painter, Some(path.as_str())));
             }
             std::process::exit(0);
         }
@@ -7072,7 +7076,16 @@ fn main() {
             } else if cli.markdown {
                 write_out(&render::render_compare_markdown(&rows));
             } else {
-                write_out(&render::render_compare(&rows, &painter));
+                let metric_word = match metric {
+                    cli::TopMetric::Mem => "rss-peak",
+                    cli::TopMetric::Io => "io-total",
+                    _ => "cpu-time",
+                };
+                write_out(&render::render_compare(
+                    &rows,
+                    &painter,
+                    Some((path.as_str(), other_path.as_str(), metric_word, cli.by_user)),
+                ));
             }
             std::process::exit(0);
         }
@@ -10239,7 +10252,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // renders: badges, arrows, flat csv
         let rows = diff_identities(&base, &this, crate::cli::TopMetric::Cpu, 10);
         let p = render::Painter::new(false);
-        let text = render::render_compare(&rows, &p);
+        let text = render::render_compare(&rows, &p, None);
         assert!(text.contains("[NEW]") && text.contains("[GONE]"), "{text}");
         assert!(text.contains("54s → -") || text.contains("- → 54s"), "{text}");
         let csv = render::render_compare_csv(&rows);
@@ -10248,7 +10261,14 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert!(lines.next().unwrap().starts_with("hog,new,"), "{csv}");
         let md = render::render_compare_markdown(&rows);
         assert!(md.starts_with("| NAME | STATUS |"), "{md}");
-        assert!(render::render_compare(&[], &p).contains("nothing to compare"));
+        assert!(render::render_compare(&[], &p, None).contains("nothing to compare"));
+        let headed = render::render_compare(&rows, &p, Some(("this.csv", "last.csv", "cpu-time", false)));
+        assert!(
+            headed.starts_with("compare · this.csv vs last.csv · ranked by cpu-time"),
+            "{headed}"
+        );
+        let by_user = render::render_compare(&rows, &p, Some(("this.csv", "last.csv", "rss-peak", true)));
+        assert!(by_user.starts_with("compare by user · this.csv vs last.csv"), "{by_user}");
     }
 
     #[test]
@@ -10471,8 +10491,12 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert_eq!(w.mem_eta_worst_hours, Some(4.0), "the dip is the worst");
 
         let p = render::Painter::new(false);
-        let text = render::render_machine_window(&w, &p);
-        assert!(text.contains("machine window · 30 ticks"), "{text}");
+        let text = render::render_machine_window(&w, &p, Some("rec.csv"));
+        assert!(text.contains("machine window · rec.csv · 30 ticks"), "{text}");
+        assert!(
+            render::render_machine_window(&w, &p, None).contains("machine window · 30 ticks"),
+            "sourceless header keeps the old shape"
+        );
         assert!(text.contains("60.0") && text.contains("443.1M moved"), "{text}");
         assert!(text.contains("3 tick(s) nonzero"), "{text}");
         assert!(!text.contains("no trend"), "{text}");
@@ -10587,7 +10611,15 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let c = cli(&["--agg", "x", "--check", "--alert-load", "4"]);
         let points = parse_record_system(&parse_points_fixture()).unwrap();
         let (episodes, _) = replay_check(&points, &c);
-        let text = render::render_replay_check(&episodes, &p);
+        let ticks = points.len();
+        let text = render::render_replay_check(&episodes, &p, Some(("rec.csv", ticks)));
+        assert!(
+            text.starts_with(&format!(
+                "sentinel replay · rec.csv · {ticks} ticks · {} excursion(s)",
+                episodes.len()
+            )),
+            "{text}"
+        );
         assert!(text.contains("watchdog fires"), "{text}");
         assert!(text.contains("never fired"), "{text}");
         assert!(text.contains("peak 7"), "{text}");
@@ -10595,7 +10627,13 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert!(csv.starts_with("sentinel,start,fire,end,ticks,peak\n"), "{csv}");
         let md = render::render_replay_check_markdown(&episodes);
         assert!(md.starts_with("| SENTINEL | START | FIRED |"), "{md}");
-        assert!(render::render_replay_check(&[], &p).contains("clean"));
+        assert!(render::render_replay_check(&[], &p, None).contains("clean"));
+        let clean = render::render_replay_check(&[], &p, Some(("quiet.csv", 40)));
+        assert!(
+            clean.starts_with("sentinel replay · quiet.csv · 40 ticks · 0 excursion(s)")
+                && clean.contains("clean — no sentinel crossed"),
+            "{clean}"
+        );
     }
 
     fn parse_points_fixture() -> String {
