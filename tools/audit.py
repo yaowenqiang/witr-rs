@@ -154,12 +154,32 @@ def audit_readme_prose_refs():
             findings.append(f"readme prose: {name} references --{tok}, which doesn't exist")
 
 
+def audit_version_not_released():
+    """The Cargo.toml version must not collide with an existing v-tag —
+    a collision means released numbers are being reused (the drift that
+    muddled the 1.3.x sequence). Uses ls-remote so it works on a fresh
+    CI checkout with no local tags."""
+    import subprocess
+    ver_m = re.search(r'^version = "([\d.]+)"', (ROOT / "Cargo.toml").read_text(), re.M)
+    if not ver_m:
+        findings.append("version: Cargo.toml has no parsable version line")
+        return
+    ver = ver_m.group(1)
+    r = subprocess.run(
+        ["git", "ls-remote", "--tags", "origin", f"refs/tags/v{ver}"],
+        capture_output=True, text=True,
+    )
+    if r.stdout.strip():
+        findings.append(f"version: v{ver} is already tagged upstream — bump before release")
+
+
 def main():
     audit_dead_flags()
     audit_config_vocabulary()
     audit_sentinel_reach()
     audit_readme_examples()
     audit_readme_prose_refs()
+    audit_version_not_released()
     if findings:
         print(f"{len(findings)} drift finding(s):")
         for f in findings:
