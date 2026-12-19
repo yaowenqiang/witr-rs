@@ -1027,9 +1027,19 @@ pub fn listener_owner(l: &crate::snapshot::Listener) -> String {
 pub fn render_record_agg(
     rows: &[crate::RecordAgg],
     p: &Painter,
+    header: Option<(&str, usize)>,
 ) -> String {
+    let mut out = String::new();
+    // the orientation line: source and sample count, digest-board style
+    if let Some((source, samples)) = header {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!("agg · {source} · {samples} sample(s)"))
+        );
+    }
     if rows.is_empty() {
-        return "no process rows in this recording\n".to_string();
+        return out + "no process rows in this recording\n";
     }
     let name_w = rows.iter().map(|r| r.name.len()).max().unwrap_or(4).clamp(4, 40);
     let pid_w = rows.iter().map(|r| r.pid.to_string().len()).max().unwrap_or(3).max(3);
@@ -1054,7 +1064,6 @@ pub fn render_record_agg(
         .max(8);
     let iopk_w = rows.iter().map(|r| agg_cell_io_peak(r).len()).max().unwrap_or(7).max(7);
     let iotot_w = rows.iter().map(|r| agg_cell_io_total(r).len()).max().unwrap_or(8).max(8);
-    let mut out = String::new();
     let _ = writeln!(
         out,
         "{:<name_w$}  {:>pid_w$}  {:>samp_w$}  {:>cpu_w$}  {:>time_w$}  {:>rss_w$}  {:>iopk_w$}  {:>iotot_w$}",
@@ -1126,9 +1135,21 @@ fn agg_cell_rss(r: &crate::RecordAgg) -> String {
 /// The `--agg --by-user` board: one row per owner across the window.
 /// RSS sums the user's processes per tick (simultaneous footprint, not
 /// a sum of peaks); CPU-TIME is the integral every member identity owes.
-pub fn render_user_agg(rows: &[crate::UserAgg], p: &Painter) -> String {
+pub fn render_user_agg(
+    rows: &[crate::UserAgg],
+    p: &Painter,
+    header: Option<(&str, usize)>,
+) -> String {
+    let mut out = String::new();
+    if let Some((source, samples)) = header {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!("agg by user · {source} · {samples} sample(s)"))
+        );
+    }
     if rows.is_empty() {
-        return "no process rows in this recording\n".to_string();
+        return out + "no process rows in this recording\n";
     }
     let user_w = rows
         .iter()
@@ -1147,7 +1168,6 @@ pub fn render_user_agg(rows: &[crate::UserAgg], p: &Painter) -> String {
     let rss_w = rows.iter().map(|r| agg_cell_rss_u(r).len()).max().unwrap_or(8).max(8);
     let iopk_w = rows.iter().map(|r| agg_cell_io_peak_u(r).len()).max().unwrap_or(7).max(7);
     let iotot_w = rows.iter().map(|r| agg_cell_io_total_u(r).len()).max().unwrap_or(8).max(8);
-    let mut out = String::new();
     let _ = writeln!(
         out,
         "{:<user_w$}  {:>samp_w$}  {:>cpu_w$}  {:>time_w$}  {:>rss_w$}  {:>iopk_w$}  {:>iotot_w$}",

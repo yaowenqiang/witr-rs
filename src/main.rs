@@ -7111,7 +7111,8 @@ fn main() {
             } else if cli.markdown {
                 write_out(&render::render_user_agg_markdown(&rows));
             } else {
-                write_out(&render::render_user_agg(&rows, &painter));
+                let uheader = Some((path.as_str(), samples.len()));
+                write_out(&render::render_user_agg(&rows, &painter, uheader));
             }
             std::process::exit(0);
         }
@@ -7131,7 +7132,8 @@ fn main() {
         } else if cli.markdown {
             write_out(&render::render_record_agg_markdown(&rows));
         } else {
-            write_out(&render::render_record_agg(&rows, &painter));
+            let header = Some((path.as_str(), samples.len()));
+            write_out(&render::render_record_agg(&rows, &painter, header));
         }
         std::process::exit(0);
     }
@@ -10066,9 +10068,16 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // the board renders and the machine formats carry raw numbers
         let rows = aggregate_record(&samples, crate::cli::TopMetric::Cpu, 10);
         let p = render::Painter::new(false);
-        let text = render::render_record_agg(&rows, &p);
+        let text = render::render_record_agg(&rows, &p, None);
         assert!(text.contains("SAMPLES") && text.contains("CPU-TIME"), "{text}");
         assert!(text.contains("hog") && text.contains("27s"), "{text}");
+        // the header orientation line: source + total sample count
+        let total_samples: usize = rows.iter().map(|r| r.samples).sum();
+        let text = render::render_record_agg(&rows, &p, Some(("rec.csv", total_samples)));
+        assert!(
+            text.starts_with(&format!("agg · rec.csv · {total_samples} sample(s)")),
+            "{text}"
+        );
         let csv = render::render_record_agg_csv(&rows);
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(
@@ -10079,7 +10088,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_record_agg_markdown(&rows);
         assert!(md.starts_with("| NAME | PID | SAMPLES |"), "{md}");
         // empty recording → the note, not a panic
-        assert!(render::render_record_agg(&[], &p).contains("no process rows"));
+        assert!(render::render_record_agg(&[], &p, None).contains("no process rows"));
     }
 
     #[test]
@@ -10133,13 +10142,13 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // the board renders; the flat formats carry raw numbers
         let rows = aggregate_record_by_user(&samples, crate::cli::TopMetric::Cpu, 10);
         let p = render::Painter::new(false);
-        let text = render::render_user_agg(&rows, &p);
+        let text = render::render_user_agg(&rows, &p, None);
         assert!(text.contains("TICKS") && text.contains("alice"), "{text}");
         let csv = render::render_user_agg_csv(&rows);
         assert!(csv.lines().nth(1).unwrap().starts_with("alice,2,75.00,100.00,15.00,400.00,400.00"), "{csv}");
         let md = render::render_user_agg_markdown(&rows);
         assert!(md.starts_with("| USER | TICKS |"), "{md}");
-        assert!(render::render_user_agg(&[], &p).contains("no process rows"));
+        assert!(render::render_user_agg(&[], &p, None).contains("no process rows"));
 
         // io rides the user rollup too: alice's two processes both write,
         // the tick sum doubles; bob carries no readings → absent cells
@@ -10690,7 +10699,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert_eq!(rows[0].io_total_bytes, None);
         assert_eq!(rows[0].io_peak_bps, None);
         let p = render::Painter::new(false);
-        let text = render::render_record_agg(&rows, &p);
+        let text = render::render_record_agg(&rows, &p, None);
         assert!(text.contains("IO PEAK") && text.contains("IO TOTAL"), "{text}");
         let csv = render::render_record_agg_csv(&rows);
         let mut lines = csv.lines();
