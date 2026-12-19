@@ -1294,14 +1294,18 @@ pub fn render_replay_check(
         return out + "clean — no sentinel crossed its line in this recording\n";
     }
     for e in episodes {
-        // units follow the sentinel: eta reads in hours, net's peak is
-        // stored MB/s, mem a percent, the rest plain counts
+        // units follow the sentinel: eta reads in hours, net's and the
+        // per-process io peaks are stored MB/s, mem a percent, the
+        // process cpu peak a percent, process memory megabytes, the
+        // rest plain counts
         let value = if e.sentinel == "mem-eta" {
             format!("{:.1}h", e.peak)
-        } else if e.sentinel == "net" {
+        } else if e.sentinel == "net" || e.sentinel == "process io" {
             format!("{:.1}MB/s", e.peak)
-        } else if e.sentinel == "mem-pct" {
+        } else if e.sentinel == "mem-pct" || e.sentinel == "process cpu" {
             format!("{:.1}%", e.peak)
+        } else if e.sentinel == "process memory" {
+            format!("{:.0}MB", e.peak)
         } else {
             format!("{:.0}", e.peak)
         };
@@ -1318,7 +1322,12 @@ pub fn render_replay_check(
                 crate::history::ALERT_CYCLES
             ),
         };
-        let line = format!("⚠ {} — over {span} · {fate} — peak {value}", e.sentinel);
+        let who = e
+            .identity
+            .as_deref()
+            .map(|i| format!(" · {i}"))
+            .unwrap_or_default();
+        let line = format!("⚠ {}{who} — over {span} · {fate} — peak {value}", e.sentinel);
         let _ = writeln!(out, "{}", p.red(&line));
     }
     out
@@ -1913,19 +1922,22 @@ pub fn render_events_digest_markdown(rows: &[crate::DigestRow]) -> String {
     out
 }
 
-/// `--agg --check --csv`: one row per episode, raw stamps.
+/// `--agg --check --csv`: one row per episode, raw stamps. The identity
+/// column trails (empty on the machine sentinels) — columns only ever
+/// append at the tail.
 pub fn render_replay_check_csv(episodes: &[crate::ReplayEpisode]) -> String {
-    let mut out = String::from("sentinel,start,fire,end,ticks,peak\n");
+    let mut out = String::from("sentinel,start,fire,end,ticks,peak,identity\n");
     for e in episodes {
         let fire = e.fire.map(|f| f.to_string()).unwrap_or_default();
         out.push_str(&format!(
-            "{},{},{},{},{},{:.2}\n",
+            "{},{},{},{},{},{:.2},{}\n",
             csv_field(&e.sentinel),
             e.start,
             fire,
             e.end,
             e.ticks,
             e.peak,
+            csv_field(e.identity.as_deref().unwrap_or("")),
         ));
     }
     out
@@ -1934,19 +1946,20 @@ pub fn render_replay_check_csv(episodes: &[crate::ReplayEpisode]) -> String {
 /// `--agg --check --markdown`.
 pub fn render_replay_check_markdown(episodes: &[crate::ReplayEpisode]) -> String {
     let mut out = String::from(
-        "| SENTINEL | START | FIRED | END | TICKS | PEAK |\n|---|---|---|---|---|---|\n",
+        "| SENTINEL | START | FIRED | END | TICKS | PEAK | IDENTITY |\n|---|---|---|---|---|---|---|\n",
     );
     for e in episodes {
         let fire = e.fire.map(fmt_time).unwrap_or_else(|| "-".into());
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {:.2} |",
+            "| {} | {} | {} | {} | {} | {:.2} | {} |",
             e.sentinel,
             fmt_time(e.start),
             fire,
             fmt_time(e.end),
             e.ticks,
             e.peak,
+            e.identity.as_deref().unwrap_or("-"),
         );
     }
     out

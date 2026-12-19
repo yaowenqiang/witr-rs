@@ -4195,6 +4195,10 @@ pub(crate) struct ReplayEpisode {
     /// The most severe reading inside the window (max everywhere except
     /// the eta sentinel, where lower is worse).
     pub(crate) peak: f64,
+    /// The process identity ("hog (pid 42)") for the per-process replay;
+    /// `None` on the machine sentinels, whose rows have no owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) identity: Option<String>,
 }
 
 /// Per-sentinel episode state: opens on the first over-tick, accumulates
@@ -4257,6 +4261,7 @@ impl EpisodeTrack {
             end: self.end,
             ticks: self.ticks,
             peak: self.peak,
+            identity: None,
         })
     }
 }
@@ -4364,6 +4369,23 @@ pub(crate) fn replay_check(
     push_episode!("mem-eta", etas, etas.close(dt));
     out.sort_by_key(|e| e.start);
     let mut not_judgeable: Vec<&'static str> = Vec::new();
+    // a recording with no _system rows at all (a process-only capture):
+    // the column-judged machine sentinels have nothing to walk — name
+    // them rather than pass silently
+    if points.is_empty() {
+        for (armed, name) in [
+            (cli.alert_load.is_some(), "--alert-load"),
+            (cli.alert_mem_pct.is_some(), "--alert-mem-pct"),
+            (cli.alert_count.is_some(), "--alert-count"),
+            (cli.alert_zombies.is_some(), "--alert-zombies"),
+            (cli.alert_dstate.is_some(), "--alert-dstate"),
+            (cli.alert_failed_units.is_some(), "--alert-failed-units"),
+        ] {
+            if armed {
+                not_judgeable.push(name);
+            }
+        }
+    }
     // net needs at least one rate reading (the first tick never has one);
     // eta needs the source watch to have computed the trend
     if cli.alert_net.is_some() && !net_seen {
@@ -4386,6 +4408,122 @@ pub(crate) fn replay_check(
         (cli.alert_temp.is_some(), "--alert-temp"),
         (cli.alert_gpu_mem_pct.is_some(), "--alert-gpu-mem-pct"),
         (cli.alert_deleted_gb.is_some(), "--alert-deleted-gb"),
+    ] {
+        if armed {
+            not_judgeable.push(name);
+        }
+    }
+    (out, not_judgeable)
+}
+
+/// Judge the per-process thresholds the record file actually carries —
+/// cpu (%), memory (MB), io (MB/s) — per identity, tick by tick. The
+/// same episode shape as the machine replay (streaks, fire estimates,
+/// never-fired spikes); the identity rides the episode so the report
+/// names the process, not just the metric. The thresholds whose columns
+/// a recording never carries (fds, connections, threads, per-process
+/// TCP, the self-baseline's history window, the edge watchers, the
+/// container scopes) come back in the not-judgeable list when armed.
+pub(crate) fn replay_process_check(
+    samples: &[ProcSample],
+    cli: &cli::Cli,
+) -> (Vec<ReplayEpisode>, Vec<&'static str>) {
+    let mut stamps: Vec<i64> = samples.iter().map(|s| s.at).collect();
+    stamps.sort_unstable();
+    stamps.dedup();
+    let dt = median_dt(&stamps);
+    // group by identity and walk each identity's own timeline (merged
+    // globs may interleave ticks, so sort within the group)
+    let mut rows: std::collections::BTreeMap<(Pid, String), Vec<&ProcSample>> = Default::default();
+    for s in samples {
+        rows.entry((s.pid, s.name.clone())).or_default().push(s);
+    }
+    let mut out: Vec<ReplayEpisode> = Vec::new();
+    let mut io_seen = false;
+    for ((pid, name), ticks) in rows {
+        let mut group = ticks;
+        group.sort_by_key(|s| s.at);
+        let identity = format!("{name} (pid {pid})");
+        let mut cpu = EpisodeTrack::new(false);
+        let mut mem = EpisodeTrack::new(false);
+        let mut io = EpisodeTrack::new(false);
+        for s in &group {
+            if let Some(limit) = cli.alert_cpu {
+                // the recording's cpu column is the same reading the
+                // boards render; a blank cell (no reading) skips the
+                // tick without breaking the streak
+                if let Some(c) = s.cpu {
+                    if let Some(e) = cpu.feed(s.at, c > limit, c, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: "process cpu".into(),
+                            identity: Some(identity.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
+            if let Some(limit_mb) = cli.alert_mem {
+                if let Some(mb) = s.rss_mb {
+                    if let Some(e) = mem.feed(s.at, mb > limit_mb as f64, mb, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: "process memory".into(),
+                            identity: Some(identity.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
+            // the recorder writes bytes/s; the threshold is MB/s — the
+            // same conversion the live judge applies
+            if let Some(limit) = cli.alert_io {
+                if let Some(bps) = s.io_bps {
+                    io_seen = true;
+                    let mbps = bps / 1_048_576.0;
+                    if let Some(e) = io.feed(s.at, mbps > limit, mbps, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: "process io".into(),
+                            identity: Some(identity.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
+        }
+        for (sentinel, track) in [
+            ("process cpu", &mut cpu),
+            ("process memory", &mut mem),
+            ("process io", &mut io),
+        ] {
+            if let Some(e) = track.close(dt) {
+                out.push(ReplayEpisode {
+                    sentinel: sentinel.into(),
+                    identity: Some(identity.clone()),
+                    ..e
+                });
+            }
+        }
+    }
+    out.sort_by_key(|e| e.start);
+    let mut not_judgeable: Vec<&'static str> = Vec::new();
+    // the io column needs at least one rate reading
+    if cli.alert_io.is_some() && !io_seen {
+        not_judgeable.push("--alert-io");
+    }
+    // the columns a record file never carries: fd / connection / thread
+    // counts, per-process TCP rates, the self-baseline's history window,
+    // the edge watchers and the container scopes — armed means named,
+    // not silently swallowed
+    for (armed, name) in [
+        (cli.alert_fd.is_some(), "--alert-fd"),
+        (cli.alert_conn.is_some(), "--alert-conn"),
+        (cli.alert_threads.is_some(), "--alert-threads"),
+        (cli.alert_net_per_proc.is_some(), "--alert-net-per-proc"),
+        (cli.alert_baseline.is_some(), "--alert-baseline"),
+        (cli.alert_exe_changed, "--alert-exe-changed"),
+        (cli.alert_new_remote, "--alert-new-remote"),
+        (cli.alert_container, "--alert-container"),
+        (cli.alert_container_cpu.is_some(), "--alert-container-cpu"),
+        (cli.alert_container_mem_pct.is_some(), "--alert-container-mem-pct"),
     ] {
         if armed {
             not_judgeable.push(name);
@@ -6915,7 +7053,7 @@ fn main() {
         // per-process thresholds can't replay (the recording's process
         // rows carry no history-window state), the machine ones can.
         if cli.check {
-            let any_armed = [
+            let any_machine_armed = [
                 cli.alert_load.is_some(),
                 cli.alert_mem_pct.is_some(),
                 cli.alert_count.is_some(),
@@ -6927,27 +7065,55 @@ fn main() {
             ]
             .into_iter()
             .any(|a| a);
-            if !any_armed {
+            let any_process_armed = [
+                cli.alert_cpu.is_some(),
+                cli.alert_mem.is_some(),
+                cli.alert_io.is_some(),
+            ]
+            .into_iter()
+            .any(|a| a);
+            if !any_machine_armed && !any_process_armed {
                 eprintln!(
-                    "--agg --check replays the machine sentinels: --alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the recording's _system rows; the other --alert-* sentinels have no column in a record file and can't replay"
+                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io judge the process rows); the other --alert-* sentinels have no column in a record file and can't replay"
                 );
                 std::process::exit(4);
             }
-            let points = match parse_record_system(&text) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("--agg {path}: {e}");
-                    std::process::exit(5);
-                }
-            };            let mut points = points;
+            // a process-only recording (no _system rows) is fine when
+            // only process sentinels are armed: the parse error is
+            // carried, not fatal
+            let (mut points, sys_err) = match parse_record_system(&text) {
+                Ok(p) => (p, None),
+                Err(e) => (Vec::new(), Some(e)),
+            };
             slice_window(&mut points, cutoff, |p| p.at);
-            if points.is_empty() {
-                eprintln!("--agg {path}: no machine samples in the requested window --since");
+            let mut proc_samples = parse_record_processes(&text);
+            slice_window(&mut proc_samples, cutoff, |s| s.at);
+            if points.is_empty() && proc_samples.is_empty() {
+                if let Some(e) = sys_err {
+                    eprintln!("--agg {path}: {e}");
+                } else {
+                    eprintln!("--agg {path}: no rows in the requested window --since");
+                }
                 std::process::exit(5);
             }
-            let (episodes, not_judgeable) = replay_check(&points, &cli);
+            let mut episodes = Vec::new();
+            let mut not_judgeable: Vec<&'static str> = Vec::new();
+            if any_machine_armed {
+                let (eps, nj) = replay_check(&points, &cli);
+                episodes.extend(eps);
+                not_judgeable.extend(nj);
+            }
+            if any_process_armed {
+                let (eps, nj) = replay_process_check(&proc_samples, &cli);
+                episodes.extend(eps);
+                not_judgeable.extend(nj);
+            }
+            episodes.sort_by_key(|e| e.start);
+            not_judgeable.sort_unstable();
+            not_judgeable.dedup();
+            let walked = points.len() + proc_samples.len();
             if cli.json {
-                let doc = serde_json::json!({
+                let mut doc = serde_json::json!({
                     "schema_version": SCHEMA_VERSION,
                     "generated_at": util::now_unix(),
                     "source": agg_paths,
@@ -6955,6 +7121,9 @@ fn main() {
                     "episodes": episodes,
                     "not_judgeable": not_judgeable,
                 });
+                if !proc_samples.is_empty() {
+                    doc["process_ticks"] = serde_json::json!(proc_samples.len());
+                }
                 write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
             } else if cli.csv {
                 write_out(&render::render_replay_check_csv(&episodes));
@@ -6966,7 +7135,7 @@ fn main() {
                 write_out(&render::render_replay_check(
                     &episodes,
                     &painter,
-                    Some((path.as_str(), points.len())),
+                    Some((path.as_str(), walked)),
                 ));
             }
             if !not_judgeable.is_empty() {
@@ -10624,7 +10793,10 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert!(text.contains("never fired"), "{text}");
         assert!(text.contains("peak 7"), "{text}");
         let csv = render::render_replay_check_csv(&episodes);
-        assert!(csv.starts_with("sentinel,start,fire,end,ticks,peak\n"), "{csv}");
+        assert!(
+            csv.starts_with("sentinel,start,fire,end,ticks,peak,identity\n"),
+            "{csv}"
+        );
         let md = render::render_replay_check_markdown(&episodes);
         assert!(md.starts_with("| SENTINEL | START | FIRED |"), "{md}");
         assert!(render::render_replay_check(&[], &p, None).contains("clean"));
@@ -10656,6 +10828,142 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             ));
         }
         rows.join("\n")
+    }
+
+    fn proc_fixture(at: i64, pid: Pid, name: &str, cpu: f64, rss_mb: f64, io_bps: f64) -> ProcSample {
+        ProcSample {
+            at,
+            pid,
+            name: name.to_string(),
+            cpu: Some(cpu),
+            rss_mb: Some(rss_mb),
+            user: Some("root".into()),
+            io_bps: Some(io_bps),
+        }
+    }
+
+    #[test]
+    fn replay_process_check_judges_process_rows_per_identity() {
+        let cli = |args: &[&str]| cli::Cli::parse_from(["witr"].iter().chain(args.iter()).copied());
+        // hog over every cpu tick (fires); spike only 3 ticks (never
+        // fires); idle never crosses anything
+        let mut samples = Vec::new();
+        for i in 0..10 {
+            samples.push(proc_fixture(1_766_000_000 + i * 10, 1, "hog", 90.0, 512.0, 0.0));
+        }
+        for i in 0..10 {
+            samples.push(proc_fixture(1_766_000_000 + i * 10, 2, "idle", 1.0, 30.0, 0.0));
+        }
+        for i in 20..23 {
+            samples.push(proc_fixture(1_766_000_000 + i * 10, 3, "spike", 99.0, 30.0, 0.0));
+        }
+        let c = cli(&["--agg", "x", "--check", "--alert-cpu", "50"]);
+        let (episodes, nj) = replay_process_check(&samples, &c);
+        assert_eq!(episodes.len(), 2, "{episodes:?}");
+        assert!(nj.is_empty(), "{nj:?}");
+        assert_eq!(episodes[0].sentinel, "process cpu");
+        assert_eq!(episodes[0].identity.as_deref(), Some("hog (pid 1)"));
+        assert_eq!(episodes[0].start, 1_766_000_000);
+        assert_eq!(episodes[0].fire, Some(1_766_000_040), "4 spacings after start");
+        assert_eq!(episodes[0].ticks, 10);
+        assert_eq!(episodes[0].peak, 90.0);
+        assert_eq!(episodes[1].identity.as_deref(), Some("spike (pid 3)"));
+        assert_eq!(episodes[1].ticks, 3);
+        assert_eq!(episodes[1].fire, None);
+
+        // memory rides its own sentinel; the peak is the worst rss
+        let c = cli(&["--agg", "x", "--check", "--alert-mem", "400"]);
+        let (episodes, _) = replay_process_check(&samples, &c);
+        assert_eq!(episodes.len(), 1, "{episodes:?}");
+        assert_eq!(episodes[0].sentinel, "process memory");
+        assert_eq!(episodes[0].peak, 512.0);
+
+        // io reads bytes/s against an MB/s threshold, like the live judge
+        let mut loud = Vec::new();
+        for i in 0..6 {
+            loud.push(proc_fixture(
+                1_766_000_000 + i * 10,
+                9,
+                "writer",
+                2.0,
+                30.0,
+                2.0 * 1_048_576.0,
+            ));
+        }
+        let c = cli(&["--agg", "x", "--check", "--alert-io", "1"]);
+        let (episodes, _) = replay_process_check(&loud, &c);
+        assert_eq!(episodes.len(), 1, "{episodes:?}");
+        assert_eq!(episodes[0].sentinel, "process io");
+        assert_eq!(episodes[0].peak, 2.0);
+
+        // io armed but the recording carries no rates at all: named
+        let mut quiet = loud;
+        for s in quiet.iter_mut() {
+            s.io_bps = None;
+        }
+        let (episodes, nj) = replay_process_check(&quiet, &c);
+        assert!(episodes.is_empty());
+        assert_eq!(nj, ["--alert-io"], "{nj:?}");
+
+        // the columns a record file never carries are named when armed
+        let c = cli(&[
+            "--agg", "x", "--check", "--alert-fd", "100", "--alert-conn", "50",
+            "--alert-threads", "200", "--alert-net-per-proc", "10",
+            "--alert-baseline", "hog:cpu:2x", "--alert-exe-changed",
+            "--alert-new-remote", "--alert-container", "--alert-container-cpu", "80",
+            "--alert-container-mem-pct", "90",
+        ]);
+        let (_, nj) = replay_process_check(&samples, &c);
+        assert_eq!(
+            nj,
+            [
+                "--alert-fd",
+                "--alert-conn",
+                "--alert-threads",
+                "--alert-net-per-proc",
+                "--alert-baseline",
+                "--alert-exe-changed",
+                "--alert-new-remote",
+                "--alert-container",
+                "--alert-container-cpu",
+                "--alert-container-mem-pct",
+            ],
+            "{nj:?}"
+        );
+
+        // the three surfaces carry the identity
+        let p = render::Painter::new(false);
+        let eps = [
+            ReplayEpisode {
+                sentinel: "process cpu".into(),
+                start: 1_766_000_000,
+                fire: Some(1_766_000_040),
+                end: 1_766_000_090,
+                ticks: 10,
+                peak: 90.0,
+                identity: Some("hog (pid 1)".into()),
+            },
+            ReplayEpisode {
+                sentinel: "load".into(),
+                start: 1_766_000_000,
+                fire: None,
+                end: 1_766_000_020,
+                ticks: 3,
+                peak: 7.0,
+                identity: None,
+            },
+        ];
+        let text = render::render_replay_check(&eps, &p, None);
+        assert!(text.contains("⚠ process cpu · hog (pid 1) — over"), "{text}");
+        assert!(text.contains("peak 90.0%"), "{text}");
+        assert!(text.contains("⚠ load — over"), "machine rows keep the old shape: {text}");
+        let csv = render::render_replay_check_csv(&eps);
+        assert!(csv.starts_with("sentinel,start,fire,end,ticks,peak,identity\n"), "{csv}");
+        assert!(csv.contains("process cpu,1766000000,1766000040,1766000090,10,90.00,hog (pid 1)"), "{csv}");
+        assert!(csv.contains("\nload,1766000000,,1766000020,3,7.00,\n"), "machine rows carry an empty identity: {csv}");
+        let md = render::render_replay_check_markdown(&eps);
+        assert!(md.starts_with("| SENTINEL | START | FIRED | END | TICKS | PEAK | IDENTITY |"), "{md}");
+        assert!(md.contains("| hog (pid 1) |"), "{md}");
     }
 
     #[test]
