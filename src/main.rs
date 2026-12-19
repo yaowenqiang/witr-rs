@@ -5881,14 +5881,14 @@ fn main() {
     };
     // --since: session-digest window (replay digest or TUI summary page)
     let since_secs = match &cli.since {
-        Some(raw) => match util::parse_duration(raw) {
+        Some(raw) if !raw.starts_with('@') => match util::parse_duration(raw) {
             Some(secs) => Some(secs as u64),
             None => {
                 eprintln!("invalid --since duration {:?} (try 30s, 5m, 2h, 1d)", raw);
                 std::process::exit(4);
             }
         },
-        None => None,
+        _ => None,
     };
     if recent_secs.is_some() && cli.interactive {
         eprintln!("--recent filters the static listing; drop --recent or drop -i");
@@ -6460,8 +6460,10 @@ fn main() {
             };
             text.push_str(&body);
         }
-        let since = since_secs
-            .map(|s| util::now_unix() - s as i64)
+        let since = cli
+            .since
+            .as_deref()
+            .and_then(|raw| util::parse_since_cutoff(raw, util::now_unix()))
             .unwrap_or(0);
         let mut rows_all = events_digest(&text, since);
         // --host slices the tally to one peer (substring: the events
@@ -6882,8 +6884,10 @@ fn main() {
             };
             text.push_str(&body);
         }
-        // --since slices every board's input to the recent window
-        let cutoff = since_secs.map(|s| util::now_unix() - s as i64);
+        // --since slices every board's input: @absolute wins, duration
+        // converts to a cutoff relative to now
+        let cutoff =
+            cli.since.as_deref().and_then(|raw| util::parse_since_cutoff(raw, util::now_unix()));
         // --agg --check: the sentinel replay — walk the machine samples
         // and report every excursion, with the fire estimate. The
         // per-process thresholds can't replay (the recording's process

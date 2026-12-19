@@ -429,6 +429,17 @@ pub fn parse_etime_to_secs(s: &str) -> Option<i64> {
 /// Parse a human duration into seconds: "30" (bare seconds), "30s", "5m",
 /// "2h", "1d", and compound forms like "1h30m". Returns None on garbage,
 /// empty input or non-positive results.
+/// Parse a `--since` value into a cutoff: either a duration ("30m",
+/// "2h", "1d" — via [`parse_duration`], cutoff = now − duration) or an
+/// absolute `@<unix-seconds>` timestamp (cutoff = the stamp). "Only
+/// since the incident" wants the absolute form; None = unparsable.
+pub fn parse_since_cutoff(raw: &str, now: i64) -> Option<i64> {
+    if let Some(ts) = raw.strip_prefix('@') {
+        return ts.parse::<i64>().ok();
+    }
+    parse_duration(raw).map(|d| now - d)
+}
+
 pub fn parse_duration(s: &str) -> Option<i64> {
     let s = s.trim();
     if s.is_empty() {
@@ -512,6 +523,23 @@ pub fn split_host_port(s: &str) -> Option<(String, u16)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_since_cutoff_handles_durations_and_absolute_stamps() {
+        let now = 1_700_000_000;
+        // duration → cutoff relative to now
+        assert_eq!(parse_since_cutoff("1h", now), Some(now - 3600));
+        assert_eq!(parse_since_cutoff("30m", now), Some(now - 1800));
+        // @absolute → the stamp itself
+        assert_eq!(parse_since_cutoff("@1700000000", now), Some(1_700_000_000));
+        // a stamp far in the past slices correctly regardless of now
+        assert!(parse_since_cutoff("@1", now).unwrap() < now);
+        // unparsable forms → None
+        assert_eq!(parse_since_cutoff("nonsense", now), None);
+        assert_eq!(parse_since_cutoff("@", now), None);
+        assert_eq!(parse_since_cutoff("@abc", now), None);
+    }
+
+
     use super::*;
 
     #[test]
