@@ -6357,6 +6357,10 @@ fn main() {
         eprintln!("--host slices an --events-digest board; add --events-digest FILE");
         std::process::exit(4);
     }
+    if cli.open_only && cli.events_digest.is_empty() {
+        eprintln!("--open-only filters an --events-digest board; add --events-digest FILE");
+        std::process::exit(4);
+    }
     if cli.compare.is_some() && cli.agg.is_none() {
         eprintln!("--compare contrasts two recordings; give this window with --agg FILE");
         std::process::exit(4);
@@ -6471,6 +6475,9 @@ fn main() {
         if let Some(h) = &cli.host {
             let needle = h.to_lowercase();
             rows_all.retain(|r| r.host.to_lowercase().contains(&needle));
+        }
+        if cli.open_only {
+            rows_all.retain(|r| r.open > 0);
         }
         let rows: Vec<_> = rows_all
             .iter()

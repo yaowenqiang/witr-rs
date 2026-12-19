@@ -1194,6 +1194,15 @@ pub struct Cli {
     pub host: Option<String>,
 
     #[arg(
+        long = "open-only",
+        help = t(
+            "搭配 --events-digest：只看仍未恢复的哨兵(open > 0 的行)——\"现在还有什么坏着\"的分诊视角,与 --host 切片可叠加",
+            "Pairs with --events-digest: keep only the sentinels that are still open (open > 0 rows) — the triage view of \"what is still broken right now\", stackable with --host"
+        )
+    )]
+    pub open_only: bool,
+
+    #[arg(
         long,
         value_name = "FILE",
         help = t(
