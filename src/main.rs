@@ -4417,14 +4417,15 @@ pub(crate) fn replay_check(
 }
 
 /// Judge the per-process thresholds the record file actually carries —
-/// cpu (%), memory (MB), io (MB/s), and the RSS-leak suspicion — per
-/// identity, tick by tick. The same episode shape as the machine replay
-/// (streaks, fire estimates, never-fired spikes); the identity rides the
-/// episode so the report names the process, not just the metric. The
-/// thresholds whose columns a recording never carries (fds, connections,
-/// threads, per-process TCP, the self-baseline's history window, the
-/// edge watchers, the container scopes, the fd/thread leak siblings)
-/// come back in the not-judgeable list when armed.
+/// cpu (%), memory (MB), io (MB/s), the RSS-leak suspicion and the
+/// self-baseline deviation — per identity, tick by tick. The same
+/// episode shape as the machine replay (streaks, fire estimates,
+/// never-fired spikes); the identity rides the episode so the report
+/// names the process, not just the metric. The thresholds whose columns
+/// a recording never carries (fds, connections, threads, per-process
+/// TCP, the baseline file, the edge watchers, the container scopes, the
+/// fd/thread leak siblings) come back in the not-judgeable list when
+/// armed.
 pub(crate) fn replay_process_check(
     samples: &[ProcSample],
     cli: &cli::Cli,
@@ -4442,6 +4443,7 @@ pub(crate) fn replay_process_check(
     let mut out: Vec<ReplayEpisode> = Vec::new();
     let mut io_seen = false;
     let mut leak_seen = false;
+    let mut dev_seen = false;
     for ((pid, name), ticks) in rows {
         let mut group = ticks;
         group.sort_by_key(|s| s.at);
@@ -4450,9 +4452,14 @@ pub(crate) fn replay_process_check(
         let mut mem = EpisodeTrack::new(false);
         let mut io = EpisodeTrack::new(false);
         let mut leak = EpisodeTrack::new(false);
+        let mut dev = EpisodeTrack::new(false);
         // the leak detector's trailing window: the same ≤60-sample span
         // the live sentinel keeps per pid
         let mut rss_tail: Vec<f64> = Vec::new();
+        // the deviation sentinel's own trailing window (the current
+        // reading rides in it — the median can't be dragged by the burst
+        // itself until half the window turns over, live and replay alike)
+        let mut dev_tail: Vec<f64> = Vec::new();
         for s in &group {
             if let Some(limit) = cli.alert_cpu {
                 // the recording's cpu column is the same reading the
@@ -4523,12 +4530,47 @@ pub(crate) fn replay_process_check(
                     }
                 }
             }
+            // the deviation sentinel judges the identity's trailing cpu
+            // median with the live detector's exact arithmetic: the
+            // current reading clears the absolute floor and the factor ×
+            // median line; the episode's peak is the worst multiple
+            if let Some(factor) = cli.alert_deviation {
+                if let Some(c) = s.cpu {
+                    dev_tail.push(c);
+                    if dev_tail.len() > history::DEV_SAMPLES {
+                        dev_tail.remove(0);
+                    }
+                    let mut over = false;
+                    let mut mult = 0.0f64;
+                    if dev_tail.len() >= history::DEV_MIN_SAMPLES {
+                        dev_seen = true;
+                        let mut vals = dev_tail.clone();
+                        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let median = vals[vals.len() / 2];
+                        if median > 0.0
+                            && c >= history::DEV_FLOOR_PCT
+                            && c >= factor * median
+                        {
+                            over = true;
+                            mult = c / median;
+                        }
+                    }
+                    if let Some(e) = dev.feed(s.at, over, mult, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: "process deviation".into(),
+                            identity: Some(identity.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
         }
         for (sentinel, track) in [
             ("process cpu", &mut cpu),
             ("process memory", &mut mem),
             ("process io", &mut io),
             ("process leak", &mut leak),
+            ("process deviation", &mut dev),
         ] {
             if let Some(e) = track.close(dt) {
                 out.push(ReplayEpisode {
@@ -4548,6 +4590,10 @@ pub(crate) fn replay_process_check(
     }
     if cli.alert_leak.is_some() && !leak_seen {
         not_judgeable.push("--alert-leak");
+    }
+    // the deviation window needs some identity with ≥12 cpu samples
+    if cli.alert_deviation.is_some() && !dev_seen {
+        not_judgeable.push("--alert-deviation");
     }
     // the columns a record file never carries: fd / connection / thread
     // counts, per-process TCP rates, the self-baseline's history window,
@@ -7112,12 +7158,13 @@ fn main() {
                 cli.alert_mem.is_some(),
                 cli.alert_io.is_some(),
                 cli.alert_leak.is_some(),
+                cli.alert_deviation.is_some(),
             ]
             .into_iter()
             .any(|a| a);
             if !any_machine_armed && !any_process_armed {
                 eprintln!(
-                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak judge the process rows); the other --alert-* sentinels have no column in a record file and can't replay"
+                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-deviation judge the process rows); the other --alert-* sentinels have no column in a record file and can't replay"
                 );
                 std::process::exit(4);
             }
@@ -11066,6 +11113,64 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let text = render::render_replay_check(&eps, &p, None);
         assert!(text.contains("⚠ process leak · leaker (pid 5)"), "{text}");
         assert!(text.contains("peak +65.0MB"), "{text}");
+    }
+
+    #[test]
+    fn replay_process_check_judges_deviation_from_own_baseline() {
+        let cli = |args: &[&str]| cli::Cli::parse_from(["witr"].iter().chain(args.iter()).copied());
+        // a quiet daemon: cpu 1.0 for 20 ticks, then a 25% burst — the
+        // burst clears the floor and the 3× median line from its first
+        // tick (the window's median stays 1.0 until half of it turns over)
+        let mut samples: Vec<ProcSample> = (0..20)
+            .map(|i| proc_fixture(1_766_000_000 + i * 10, 8, "daemon", 1.0, 50.0, 0.0))
+            .collect();
+        samples.extend(
+            (20..26).map(|i| proc_fixture(1_766_000_000 + i * 10, 8, "daemon", 25.0, 50.0, 0.0)),
+        );
+        let c = cli(&["--agg", "x", "--check", "--alert-deviation", "3"]);
+        let (episodes, nj) = replay_process_check(&samples, &c);
+        assert_eq!(episodes.len(), 1, "{episodes:?}");
+        assert!(nj.is_empty(), "{nj:?}");
+        assert_eq!(episodes[0].sentinel, "process deviation");
+        assert_eq!(episodes[0].identity.as_deref(), Some("daemon (pid 8)"));
+        assert_eq!(episodes[0].start, 1_766_000_200, "the first burst tick");
+        assert_eq!(episodes[0].ticks, 6);
+        assert_eq!(episodes[0].fire, Some(1_766_000_240), "5 suspicious samples arm it");
+        assert_eq!(episodes[0].peak, 25.0, "the worst multiple, cur/median");
+
+        // under the floor counts as quiet: a 3% blip on the same baseline
+        // never counts, whatever the factor
+        let mut quiet_blip: Vec<ProcSample> = (0..20)
+            .map(|i| proc_fixture(1_766_000_000 + i * 10, 9, "calm", 1.0, 50.0, 0.0))
+            .collect();
+        quiet_blip.extend(
+            (20..26).map(|i| proc_fixture(1_766_000_000 + i * 10, 9, "calm", 3.0, 50.0, 0.0)),
+        );
+        let (episodes, _) = replay_process_check(&quiet_blip, &c);
+        assert!(episodes.is_empty(), "{episodes:?}");
+
+        // fewer than 12 cpu samples per identity: named, not silent
+        let short: Vec<ProcSample> = (0..6)
+            .map(|i| proc_fixture(1_766_000_000 + i * 10, 10, "brief", 90.0, 50.0, 0.0))
+            .collect();
+        let (episodes, nj) = replay_process_check(&short, &c);
+        assert!(episodes.is_empty());
+        assert_eq!(nj, ["--alert-deviation"], "{nj:?}");
+
+        // the deviation episode renders with its multiple
+        let p = render::Painter::new(false);
+        let eps = [ReplayEpisode {
+            sentinel: "process deviation".into(),
+            start: 1_766_000_200,
+            fire: Some(1_766_000_240),
+            end: 1_766_000_250,
+            ticks: 6,
+            peak: 25.0,
+            identity: Some("daemon (pid 8)".into()),
+        }];
+        let text = render::render_replay_check(&eps, &p, None);
+        assert!(text.contains("⚠ process deviation · daemon (pid 8)"), "{text}");
+        assert!(text.contains("peak 25.0×"), "{text}");
     }
 
     #[test]

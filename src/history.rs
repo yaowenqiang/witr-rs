@@ -2759,9 +2759,11 @@ const SAMPLES: usize = 8;
 /// window its median is computed over, the minimum history before it
 /// arms, and the absolute floor under which a reading is noise no matter
 /// how many times the baseline it clears.
-const DEV_SAMPLES: usize = 40; // ~2 min at the 3s TUI refresh
-const DEV_MIN_SAMPLES: usize = 12;
-const DEV_FLOOR_PCT: f64 = 5.0;
+/// Self-baseline deviation constants — `pub(crate)` so the recording
+/// replay judges with the exact numbers the live sentinel uses.
+pub(crate) const DEV_SAMPLES: usize = 40; // ~2 min at the 3s TUI refresh
+pub(crate) const DEV_MIN_SAMPLES: usize = 12;
+pub(crate) const DEV_FLOOR_PCT: f64 = 5.0;
 /// Detail-page CPU chart window (~10 min at the 3s TUI refresh).
 const BIG_SAMPLES: usize = 120;
 const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);

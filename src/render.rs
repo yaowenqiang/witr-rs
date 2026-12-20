@@ -1308,6 +1308,8 @@ pub fn render_replay_check(
             format!("{:.0}MB", e.peak)
         } else if e.sentinel == "process leak" {
             format!("+{:.1}MB", e.peak)
+        } else if e.sentinel == "process deviation" {
+            format!("{:.1}×", e.peak)
         } else {
             format!("{:.0}", e.peak)
         };
