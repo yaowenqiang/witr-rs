@@ -5083,6 +5083,68 @@ pub(crate) fn events_digest(text: &str, since: i64) -> Vec<DigestRow> {
     out
 }
 
+/// One (host, sentinel) signature's two-window face-off in the
+/// `--events-digest --compare` board: fire counts both sides (absent =
+/// 0 — a sentinel that didn't fire genuinely fired zero times), the
+/// signed delta, and the MTTRs where each window paired a recovery.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct DigestDiffRow {
+    pub(crate) signature: String,
+    pub(crate) host: String,
+    pub(crate) fires_base: usize,
+    pub(crate) fires_this: usize,
+    pub(crate) fires_delta: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mttr_base: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mttr_this: Option<f64>,
+}
+
+/// Join two digests per (host, signature), ranked by the fire delta's
+/// magnitude — the headline question is "which sentinel got louder",
+/// and unlike the machine compare the units here agree, so the ranking
+/// is honest. Ties keep a stable signature order.
+pub(crate) fn diff_digests(base: &[DigestRow], this: &[DigestRow]) -> Vec<DigestDiffRow> {
+    let mut keys: std::collections::BTreeMap<(String, String), (Option<f64>, Option<f64>)> =
+        Default::default();
+    for r in base {
+        keys.entry((r.host.clone(), r.signature.clone())).or_default().0 = r.mttr_secs;
+    }
+    for r in this {
+        keys.entry((r.host.clone(), r.signature.clone())).or_default().1 = r.mttr_secs;
+    }
+    let fires = |rows: &[DigestRow], host: &str, sig: &str| {
+        rows.iter()
+            .find(|r| r.host == host && r.signature == sig)
+            .map(|r| r.fires)
+            .unwrap_or(0)
+    };
+    let mut out: Vec<DigestDiffRow> = keys
+        .into_iter()
+        .map(|((host, signature), (mb, mt))| {
+            let fb = fires(base, &host, &signature);
+            let ft = fires(this, &host, &signature);
+            DigestDiffRow {
+                signature,
+                host,
+                fires_base: fb,
+                fires_this: ft,
+                fires_delta: ft as i64 - fb as i64,
+                mttr_base: mb,
+                mttr_this: mt,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.fires_delta
+            .abs()
+            .cmp(&a.fires_delta.abs())
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| a.signature.cmp(&b.signature))
+    });
+    out
+}
+
 pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
     let mut out = Vec::new();
     let mut lines = text.lines().peekable();
@@ -6663,8 +6725,10 @@ fn main() {
         eprintln!("--open-only filters an --events-digest board; add --events-digest FILE");
         std::process::exit(4);
     }
-    if cli.compare.is_some() && cli.agg.is_none() {
-        eprintln!("--compare contrasts two recordings; give this window with --agg FILE");
+    if cli.compare.is_some() && cli.agg.is_none() && cli.events_digest.is_empty() {
+        eprintln!(
+            "--compare contrasts two recordings (--agg FILE) or two alert windows (--events-digest FILE); give the this-window file first"
+        );
         std::process::exit(4);
     }
     if let Some(name) = one_shot_listing_name(&cli)
@@ -6771,6 +6835,76 @@ fn main() {
             .as_deref()
             .and_then(|raw| util::parse_since_cutoff(raw, util::now_unix()))
             .unwrap_or(0);
+        // --events-digest --compare FILE: two windows of alert activity
+        // face to face — the --compare files are the base window, the
+        // --events-digest files are the window being judged. The base
+        // doesn't slice (the two windows stay independent), like the
+        // recording compare's rule.
+        if let Some(other_path) = &cli.compare {
+            if cli.open_only {
+                eprintln!(
+                    "--open-only triages the digest board's Open column; the compare board has no Open column — drop one"
+                );
+                std::process::exit(4);
+            }
+            let other_paths = match expand_input_pattern(other_path) {
+                Ok(ps) => ps,
+                Err(e) => {
+                    eprintln!("--compare {other_path}: {e}");
+                    std::process::exit(5);
+                }
+            };
+            let mut other_text = String::new();
+            for op in &other_paths {
+                match std::fs::read_to_string(op) {
+                    Ok(t) => other_text.push_str(&t),
+                    Err(e) => {
+                        eprintln!("--compare {op}: {e}");
+                        std::process::exit(5);
+                    }
+                }
+            }
+            let mut base_rows = events_digest(&other_text, 0);
+            let this_rows = events_digest(&text, since);
+            if let Some(h) = &cli.host {
+                let needle = h.to_lowercase();
+                base_rows.retain(|r| r.host.to_lowercase().contains(&needle));
+            }
+            let mut this_rows = this_rows;
+            if let Some(h) = &cli.host {
+                let needle = h.to_lowercase();
+                this_rows.retain(|r| r.host.to_lowercase().contains(&needle));
+            }
+            let diff = diff_digests(&base_rows, &this_rows);
+            let rows: Vec<_> = diff
+                .iter()
+                .take(cli.count.unwrap_or(15).max(1))
+                .cloned()
+                .collect();
+            let painter = render::Painter::new(!no_color && std::io::stdout().is_terminal());
+            let this_source = cli.events_digest.join(" + ");
+            if cli.json {
+                let doc = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "generated_at": util::now_unix(),
+                    "source": cli.events_digest,
+                    "compare": other_paths,
+                    "rows": rows,
+                });
+                write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+            } else if cli.csv {
+                write_out(&render::render_digest_compare_csv(&rows));
+            } else if cli.markdown {
+                write_out(&render::render_digest_compare_markdown(&rows));
+            } else {
+                write_out(&render::render_digest_compare(
+                    &rows,
+                    &painter,
+                    Some((this_source.as_str(), other_path.as_str())),
+                ));
+            }
+            std::process::exit(0);
+        }
         let mut rows_all = events_digest(&text, since);
         // --host slices the tally to one peer (substring: the events
         // carry the full base URL, "edge-1" hits "http://edge-1:9100")
@@ -10759,6 +10893,74 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             render::render_events_digest(&[], &p, None).contains("no alert events"),
             "empty log renders the note"
         );
+    }
+
+    #[test]
+    fn diff_digests_faces_off_fire_counts_ranked_by_movement() {
+        let row = |sig: &str, host: &str, fires: usize, mttr: Option<f64>| DigestRow {
+            signature: sig.to_string(),
+            host: host.to_string(),
+            fires,
+            recovers: fires,
+            mttr_secs: mttr,
+            open: 0,
+            last_fired_at: None,
+            last_detail: None,
+        };
+        // last week: load fired twice, quiet memory; this week: load
+        // quiet, memory five fires, disk unchanged
+        let base = vec![
+            row("load", "", 2, Some(30.0)),
+            row("service cpu", "http://edge-1:9100", 4, None),
+        ];
+        let this = vec![
+            row("machine memory", "", 5, Some(120.0)),
+            row("load", "", 0, None),
+            row("service cpu", "http://edge-1:9100", 4, Some(60.0)),
+        ];
+        let diff = diff_digests(&base, &this);
+        // ranked by |Δ|: memory +5, load -2, service cpu 0
+        assert_eq!(diff[0].signature, "machine memory");
+        assert_eq!(diff[0].fires_delta, 5);
+        assert_eq!(diff[0].mttr_base, None);
+        assert_eq!(diff[0].mttr_this, Some(120.0));
+        assert_eq!(diff[1].signature, "load");
+        assert_eq!(diff[1].fires_delta, -2, "a quieting sentinel ranks too");
+        // the unchanged sentinel still reads: 4 → 4, both MTTRs
+        let cpu = diff.iter().find(|r| r.signature == "service cpu").unwrap();
+        assert_eq!((cpu.fires_base, cpu.fires_this, cpu.fires_delta), (4, 4, 0));
+        assert_eq!(cpu.mttr_base, None);
+        assert_eq!(cpu.mttr_this, Some(60.0));
+
+        let p = render::Painter::new(false);
+        let text = render::render_digest_compare(&diff, &p, Some(("this.jsonl", "last.jsonl")));
+        assert!(text.starts_with("digest compare · this.jsonl vs last.jsonl"), "{text}");
+        assert!(text.contains("2 → 0"), "{text}");
+        assert!(text.contains("-2"), "{text}");
+        assert!(text.contains("0 → 5"), "an absent side reads as zero fires: {text}");
+        assert!(text.contains("4 → 4"), "{text}");
+        assert!(
+            render::render_digest_compare(&[], &p, None).contains("no alert events in either window"),
+            "empty windows render the note"
+        );
+        let csv = render::render_digest_compare_csv(&diff);
+        assert!(
+            csv.starts_with("host,signature,fires_base,fires_this,fires_delta,mttr_base_secs,mttr_this_secs\n"),
+            "{csv}"
+        );
+        assert!(csv.contains("machine memory,0,5,5,,120"), "missing MTTR stays an empty cell: {csv}");
+        // one fleet row makes the whole board fleet-shaped
+        let md = render::render_digest_compare_markdown(&diff);
+        assert!(md.starts_with("| HOST | SENTINEL | FIRES | Δ | MTTR |"), "{md}");
+        assert!(md.contains("| edge-1:9100 | service cpu | 4 → 4 | +0 |"), "{md}");
+        // all-local rows keep the local shape
+        let local = diff_digests(
+            &[row("load", "", 2, Some(30.0))],
+            &[row("load", "", 0, None)],
+        );
+        let md_local = render::render_digest_compare_markdown(&local);
+        assert!(md_local.starts_with("| SENTINEL | FIRES | Δ | MTTR |"), "{md_local}");
+        assert!(md_local.contains("| 2 → 0 | -2 |"), "{md_local}");
     }
 
     #[test]

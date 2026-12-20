@@ -2021,6 +2021,152 @@ pub fn render_events_digest_markdown(rows: &[crate::DigestRow]) -> String {
     out
 }
 
+/// The `--events-digest --compare` board: two windows of alert activity
+/// face to face, one row per (host, sentinel), ranked by how much the
+/// fire count moved — "which sentinel got louder this week", answered
+/// without two tallies held side by side.
+pub fn render_digest_compare(
+    rows: &[crate::DigestDiffRow],
+    p: &Painter,
+    header: Option<(&str, &str)>,
+) -> String {
+    let mut out = String::new();
+    // the orientation line: both windows, family style
+    if let Some((this, base)) = header {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!("digest compare · {this} vs {base}"))
+        );
+    }
+    if rows.is_empty() {
+        return out + "no alert events in either window — either two quiet watches or no watches at all\n";
+    }
+    let fleet = rows.iter().any(|r| !r.host.is_empty());
+    let sig_w = rows
+        .iter()
+        .map(|r| r.signature.len())
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 28);
+    let host_disp = |r: &crate::DigestDiffRow| crate::util::display_host(&r.host);
+    let host_w = if fleet {
+        rows.iter()
+            .map(|r| host_disp(r).len())
+            .max()
+            .unwrap_or(4)
+            .clamp(4, 24)
+    } else {
+        0
+    };
+    let fires_cell = |b: usize, t: usize| format!("{b} → {t}");
+    let fires_w = rows
+        .iter()
+        .map(|r| fires_cell(r.fires_base, r.fires_this).len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let mttr_cell = |r: &crate::DigestDiffRow| {
+        let side = |v: Option<f64>| {
+            v.map(|s| crate::util::fmt_age(s as i64))
+                .unwrap_or_else(|| "-".into())
+        };
+        format!("{} → {}", side(r.mttr_base), side(r.mttr_this))
+    };
+    let mttr_w = rows
+        .iter()
+        .map(mttr_cell)
+        .map(|c| c.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let mut head = String::new();
+    if fleet {
+        head.push_str(&format!("{:<host_w$}  ", "HOST"));
+    }
+    head.push_str(&format!(
+        "{:<sig_w$}  {:>fires_w$}  {:>5}  {:>mttr_w$}",
+        "SENTINEL", "FIRES", "Δ", "MTTR"
+    ));
+    let _ = writeln!(out, "{}", p.dim(&head));
+    for r in rows {
+        let mut line = String::new();
+        if fleet {
+            line.push_str(&format!("{:<host_w$}  ", host_disp(r)));
+        }
+        line.push_str(&format!(
+            "{:<sig_w$}  {:>fires_w$}  {:>+5}  {:>mttr_w$}",
+            p.bold(&r.signature),
+            fires_cell(r.fires_base, r.fires_this),
+            r.fires_delta,
+            mttr_cell(r),
+        ));
+        let _ = writeln!(out, "{}", line);
+    }
+    out
+}
+
+/// `--events-digest --compare --csv`: raw numbers, empty MTTR cells
+/// where a window never paired a recovery.
+pub fn render_digest_compare_csv(rows: &[crate::DigestDiffRow]) -> String {
+    let mut out = String::from("host,signature,fires_base,fires_this,fires_delta,mttr_base_secs,mttr_this_secs\n");
+    for r in rows {
+        let f = |v: Option<f64>| v.map(|x| format!("{x:.0}")).unwrap_or_default();
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            csv_field(&r.host),
+            csv_field(&r.signature),
+            r.fires_base,
+            r.fires_this,
+            r.fires_delta,
+            f(r.mttr_base),
+            f(r.mttr_this),
+        ));
+    }
+    out
+}
+
+/// `--events-digest --compare --markdown`.
+pub fn render_digest_compare_markdown(rows: &[crate::DigestDiffRow]) -> String {
+    let fleet = rows.iter().any(|r| !r.host.is_empty());
+    let mut out = String::from(if fleet {
+        "| HOST | SENTINEL | FIRES | Δ | MTTR |\n|---|---|---|---|---|\n"
+    } else {
+        "| SENTINEL | FIRES | Δ | MTTR |\n|---|---|---|---|\n"
+    });
+    for r in rows {
+        let side = |v: Option<f64>| {
+            v.map(|s| crate::util::fmt_age(s as i64))
+                .unwrap_or_else(|| "-".into())
+        };
+        if fleet {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} → {} | {:+} | {} → {} |",
+                crate::util::display_host(&r.host).replace('|', "\\|"),
+                r.signature,
+                r.fires_base,
+                r.fires_this,
+                r.fires_delta,
+                side(r.mttr_base),
+                side(r.mttr_this),
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "| {} | {} → {} | {:+} | {} → {} |",
+                r.signature,
+                r.fires_base,
+                r.fires_this,
+                r.fires_delta,
+                side(r.mttr_base),
+                side(r.mttr_this),
+            );
+        }
+    }
+    out
+}
+
 /// `--agg --check --csv`: one row per episode, raw stamps. The identity
 /// column trails (empty on the machine sentinels) — columns only ever
 /// append at the tail.
