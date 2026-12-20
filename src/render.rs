@@ -1518,6 +1518,101 @@ pub fn render_machine_window_markdown(w: &crate::MachineWindow) -> String {
     out
 }
 
+/// The `--agg --sys --compare` board: two machine windows face to face,
+/// one row per metric in fixed profile order — "is this week's machine
+/// running hotter than last week's", answered without eyeballing two
+/// profiles side by side.
+pub fn render_machine_compare(
+    rows: &[crate::MachineDiffRow],
+    p: &Painter,
+    header: Option<(&str, &str)>,
+) -> String {
+    let mut out = String::new();
+    // the orientation line: both windows, family style
+    if let Some((this, base)) = header {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!("machine compare · {this} vs {base}"))
+        );
+    }
+    if rows.is_empty() {
+        return out + "nothing to compare — one of the recordings had no _system rows\n";
+    }
+    let metric_w = rows
+        .iter()
+        .map(|r| r.metric.len())
+        .max()
+        .unwrap_or(6)
+        .clamp(6, 24);
+    let cell = |v: Option<f64>, digits: usize| {
+        v.map(|x| format!("{x:.digits$}"))
+            .unwrap_or_else(|| "-".into())
+    };
+    let delta_cell = |d: Option<f64>, digits: usize| {
+        d.map(|x| format!("{x:+.digits$}"))
+            .unwrap_or_else(|| "-".into())
+    };
+    let _ = writeln!(
+        out,
+        "{:<metric_w$}  {:>10}  {:>10}  {:>9}",
+        "METRIC", "BASE", "THIS", "Δ"
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "{:<metric_w$}  {:>10}  {:>10}  {:>9}",
+            p.bold(r.metric),
+            cell(r.base, r.digits),
+            cell(r.this, r.digits),
+            delta_cell(r.delta, r.digits),
+        );
+    }
+    out
+}
+
+/// `--agg --sys --compare --csv`: raw numbers, consumers diff their own
+/// way. Empty cells where a window never carried the reading.
+pub fn render_machine_compare_csv(rows: &[crate::MachineDiffRow]) -> String {
+    let mut out = String::from("metric,base,this,delta\n");
+    for r in rows {
+        let num = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_default();
+        out.push_str(&format!(
+            "{},{},{},{}\n",
+            csv_field(r.metric),
+            num(r.base),
+            num(r.this),
+            num(r.delta),
+        ));
+    }
+    out
+}
+
+/// `--agg --sys --compare --markdown`.
+pub fn render_machine_compare_markdown(rows: &[crate::MachineDiffRow]) -> String {
+    let mut out = String::from("| METRIC | BASE | THIS | Δ |\n|---|---|---|---|\n");
+    for r in rows {
+        let digits = r.digits;
+        let cell = |v: Option<f64>| {
+            v.map(|x| format!("{x:.digits$}"))
+                .unwrap_or_else(|| "-".into())
+        };
+        let delta = r
+            .delta
+            .map(|x| format!("{x:+.digits$}"))
+            .unwrap_or_else(|| "-".into());
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} |",
+            r.metric,
+            cell(r.base),
+            cell(r.this),
+            delta,
+        );
+    }
+    out
+}
+
 /// A compare cell: "base → this" with "-" standing in for a side the
 /// identity doesn't exist on.
 fn diff_cell(pair: (Option<f64>, Option<f64>), fmt: &dyn Fn(f64) -> String) -> String {

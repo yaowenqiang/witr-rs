@@ -4734,6 +4734,82 @@ pub(crate) fn machine_window(points: &[SysPoint]) -> MachineWindow {
     }
 }
 
+/// One metric's two-window face-off in the `--agg --sys --compare`
+/// board: the base value, this window's value, the delta. `None` on
+/// either side means that window never carried the reading.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct MachineDiffRow {
+    pub(crate) metric: &'static str,
+    pub(crate) base: Option<f64>,
+    pub(crate) this: Option<f64>,
+    pub(crate) delta: Option<f64>,
+    /// Decimal places the text boards render with (counts render 0,
+    /// everything else 1).
+    pub(crate) digits: usize,
+}
+
+/// Fold two machine windows into per-metric deltas, fixed profile order
+/// (cpu → memory → load → procs → network → waterlines → eta). No
+/// ranking: the board is a profile diff, and raw |Δ| across mixed units
+/// would rank nonsense.
+pub(crate) fn diff_machine_windows(
+    base: &MachineWindow,
+    this: &MachineWindow,
+) -> Vec<MachineDiffRow> {
+    const MB: f64 = 1_048_576.0;
+    let pair = |metric: &'static str, b: Option<f64>, t: Option<f64>, digits: usize| {
+        let delta = match (b, t) {
+            (Some(b), Some(t)) => Some(t - b),
+            _ => None,
+        };
+        MachineDiffRow {
+            metric,
+            base: b,
+            this: t,
+            delta,
+            digits,
+        }
+    };
+    let scale = |v: Option<f64>, k: f64| v.map(|x| x / k);
+    vec![
+        pair("cpu% avg", base.cpu_avg, this.cpu_avg, 1),
+        pair("cpu% peak", base.cpu_peak, this.cpu_peak, 1),
+        pair("mem% avg", base.mem_pct_avg, this.mem_pct_avg, 1),
+        pair("mem% peak", base.mem_pct_peak, this.mem_pct_peak, 1),
+        pair("load1 avg", base.load1_avg, this.load1_avg, 1),
+        pair("load1 peak", base.load1_peak, this.load1_peak, 1),
+        pair("procs avg", base.procs_avg, this.procs_avg, 1),
+        pair("procs peak", base.procs_peak, this.procs_peak, 0),
+        pair("net MB/s avg", scale(base.net_avg_bps, MB), scale(this.net_avg_bps, MB), 1),
+        pair("net MB/s peak", scale(base.net_peak_bps, MB), scale(this.net_peak_bps, MB), 1),
+        pair("net total MB", scale(base.net_total_bytes, MB), scale(this.net_total_bytes, MB), 1),
+        pair(
+            "zombies peak",
+            Some(base.zombies_peak as f64),
+            Some(this.zombies_peak as f64),
+            0,
+        ),
+        pair(
+            "D-state peak",
+            Some(base.dstates_peak as f64),
+            Some(this.dstates_peak as f64),
+            0,
+        ),
+        pair(
+            "failed units peak",
+            Some(base.failed_peak as f64),
+            Some(this.failed_peak as f64),
+            0,
+        ),
+        pair(
+            "mem-eta worst h",
+            base.mem_eta_worst_hours,
+            this.mem_eta_worst_hours,
+            1,
+        ),
+    ]
+}
+
 /// One `--agg --compare` row: an identity's (or user's) window stats on
 /// both sides. `None` on a side means the identity only exists in the
 /// other window — status says which.
@@ -7071,12 +7147,15 @@ fn main() {
             std::process::exit(4);
         }
         // --by-user shapes the compare fold, so it only stands against
-        // the other boards
+        // the other boards; --sys + --compare is its own board (two
+        // machine windows face to face), not a pair violation
+        let machine_compare = cli.sys && cli.compare.is_some();
         let boards = [
             (cli.by_user && cli.compare.is_none(), "--by-user"),
             (cli.check, "--check"),
-            (cli.sys, "--sys"),
-            (cli.compare.is_some(), "--compare FILE"),
+            (cli.sys && !machine_compare, "--sys"),
+            (cli.compare.is_some() && !machine_compare, "--compare FILE"),
+            (machine_compare, "--sys --compare FILE"),
         ];
         let armed: Vec<&str> = boards
             .iter()
@@ -7087,6 +7166,12 @@ fn main() {
             eprintln!(
                 "--agg renders one board per run; {} together don't compose — pick one",
                 armed.join(" + ")
+            );
+            std::process::exit(4);
+        }
+        if machine_compare && cli.by_user {
+            eprintln!(
+                "--agg --sys --compare folds machine windows, not process rows — --by-user has nothing to fold here"
             );
             std::process::exit(4);
         }
@@ -7250,6 +7335,65 @@ fn main() {
             if points.is_empty() {
                 eprintln!("--agg {path}: no machine samples in the requested window --since");
                 std::process::exit(5);
+            }
+            // --agg --sys --compare FILE: two machine windows face to
+            // face — the --compare file is the base window, the --agg
+            // file is the window being judged
+            if let Some(other_path) = &cli.compare {
+                let other_paths = match expand_input_pattern(other_path) {
+                    Ok(ps) => ps,
+                    Err(e) => {
+                        eprintln!("--compare {other_path}: {e}");
+                        std::process::exit(5);
+                    }
+                };
+                let mut other_text = String::new();
+                for op in &other_paths {
+                    match std::fs::read_to_string(op) {
+                        Ok(t) => other_text.push_str(&t),
+                        Err(e) => {
+                            eprintln!("--compare {op}: {e}");
+                            std::process::exit(5);
+                        }
+                    }
+                }
+                let mut base_points = match parse_record_system(&other_text) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("--compare {other_path}: {e}");
+                        std::process::exit(5);
+                    }
+                };
+                slice_window(&mut base_points, cutoff, |p| p.at);
+                if base_points.is_empty() {
+                    eprintln!(
+                        "--compare {other_path}: no machine samples (is this a --record file?)"
+                    );
+                    std::process::exit(5);
+                }
+                let rows = diff_machine_windows(&machine_window(&base_points), &machine_window(&points));
+                let painter = render::Painter::new(!no_color && std::io::stdout().is_terminal());
+                if cli.json {
+                    let doc = serde_json::json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "generated_at": util::now_unix(),
+                        "base": agg_paths,
+                        "compare": other_paths,
+                        "rows": rows,
+                    });
+                    write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+                } else if cli.csv {
+                    write_out(&render::render_machine_compare_csv(&rows));
+                } else if cli.markdown {
+                    write_out(&render::render_machine_compare_markdown(&rows));
+                } else {
+                    write_out(&render::render_machine_compare(
+                        &rows,
+                        &painter,
+                        Some((path.as_str(), other_path.as_str())),
+                    ));
+                }
+                std::process::exit(0);
             }
             let w = machine_window(&points);
             if cli.json {
@@ -10710,6 +10854,83 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // --count caps after the merge ranking
         let capped = events_digest(&format!("{file1}\n{file2}"), 0);
         assert!(capped.len() <= 2);
+    }
+
+    #[test]
+    fn diff_machine_windows_faces_off_per_metric() {
+        let p = render::Painter::new(false);
+        // a heavier this-week window against a quiet base
+        let base = MachineWindow {
+            ticks: 30,
+            from: None,
+            to: None,
+            cpu_avg: Some(10.0),
+            cpu_peak: Some(40.0),
+            mem_pct_avg: Some(35.0),
+            mem_pct_peak: Some(50.0),
+            load1_avg: Some(1.0),
+            load1_peak: Some(2.0),
+            procs_avg: Some(80.0),
+            procs_peak: Some(90.0),
+            net_avg_bps: Some(1.0 * 1_048_576.0),
+            net_peak_bps: Some(2.0 * 1_048_576.0),
+            net_total_bytes: Some(100.0 * 1_048_576.0),
+            zombies_peak: 0,
+            zombies_ticks: 0,
+            dstates_peak: 1,
+            dstates_ticks: 1,
+            failed_peak: 0,
+            mem_eta_worst_hours: None,
+        };
+        let this = MachineWindow {
+            cpu_avg: Some(25.0),
+            cpu_peak: Some(90.0),
+            mem_pct_avg: Some(35.0),
+            mem_pct_peak: Some(60.0),
+            load1_avg: Some(3.5),
+            load1_peak: Some(8.0),
+            procs_avg: Some(95.0),
+            procs_peak: Some(120.0),
+            net_avg_bps: Some(3.0 * 1_048_576.0),
+            net_peak_bps: Some(4.0 * 1_048_576.0),
+            net_total_bytes: Some(250.0 * 1_048_576.0),
+            zombies_peak: 2,
+            zombies_ticks: 3,
+            dstates_peak: 1,
+            dstates_ticks: 2,
+            failed_peak: 3,
+            mem_eta_worst_hours: Some(4.0),
+            ..base.clone()
+        };
+        let rows = diff_machine_windows(&base, &this);
+        let find = |m: &str| rows.iter().find(|r| r.metric == m).unwrap();
+        assert_eq!(find("cpu% avg").delta, Some(15.0));
+        assert_eq!(find("cpu% avg").base, Some(10.0));
+        // a metric that didn't move still reads, delta 0
+        assert_eq!(find("mem% avg").delta, Some(0.0));
+        // network converts bytes to MB for the face-off
+        assert_eq!(find("net total MB").delta, Some(150.0));
+        assert_eq!(find("zombies peak").delta, Some(2.0));
+        assert_eq!(find("failed units peak").delta, Some(3.0));
+        // a side one window never carried: cells hold, delta is absent
+        let row = find("mem-eta worst h");
+        assert_eq!((row.base, row.this, row.delta), (None, Some(4.0), None));
+        let text = render::render_machine_compare(&rows, &p, Some(("this.csv", "last.csv")));
+        assert!(text.starts_with("machine compare · this.csv vs last.csv"), "{text}");
+        assert!(text.contains("cpu% avg"), "{text}");
+        assert!(text.contains("+15.0"), "{text}");
+        assert!(text.contains("4.0"), "{text}");
+        assert!(
+            render::render_machine_compare(&[], &p, None).contains("nothing to compare"),
+            "empty folds render the note"
+        );
+        let csv = render::render_machine_compare_csv(&rows);
+        assert!(csv.starts_with("metric,base,this,delta\n"), "{csv}");
+        assert!(csv.contains("cpu% avg,10.00,25.00,15.00"), "{csv}");
+        assert!(csv.contains("mem-eta worst h,,4.00,"), "missing side stays an empty cell: {csv}");
+        let md = render::render_machine_compare_markdown(&rows);
+        assert!(md.starts_with("| METRIC | BASE | THIS | Δ |"), "{md}");
+        assert!(md.contains("| +15.0 |"), "{md}");
     }
 
     #[test]
