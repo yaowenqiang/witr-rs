@@ -735,6 +735,15 @@ pub struct Cli {
     pub record_max_mb: Option<u64>,
 
     #[arg(
+        long = "record-fds",
+        help = t(
+            "配合 --record：每拍统计每个进程的打开描述符数写进 fd_count 列（每进程一次目录扫描——不便宜，按需开启；线程数一列始终免费携带）。让哨兵回放能判 --alert-fd：`witr-rs --watch 5 --record day.csv --record-fds` 采一晚，白天 `--agg day.csv --check --alert-fd 500` 复盘谁在漏句柄",
+            "With --record: tally each process's open descriptors into the fd_count column every tick (one directory scan per process — not cheap, opt in; the threads column always rides free). Lets the sentinel replay judge --alert-fd: record a night with `witr-rs --watch 5 --record day.csv --record-fds`, replay it in the morning with `--agg day.csv --check --alert-fd 500`"
+        )
+    )]
+    pub record_fds: bool,
+
+    #[arg(
         long = "export-grafana",
         value_name = "FILE",
         help = t(
