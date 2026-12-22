@@ -4438,17 +4438,45 @@ pub(crate) fn replay_check(
     (out, not_judgeable)
 }
 
+/// One leak-detector tick over a trailing window: push the reading, keep
+/// the window bounded, judge with the live sentinel's arithmetic —
+/// growth over the floor across a window rising the live fraction of
+/// the time. The growth rides back as the episode's peak value (never
+/// negative — a shrinking window isn't a leak in any unit).
+pub(crate) fn leak_tick(
+    tail: &mut Vec<f64>,
+    v: f64,
+    cap: usize,
+    floor: f64,
+    fraction: f64,
+) -> (bool, f64) {
+    tail.push(v);
+    if tail.len() > cap {
+        tail.remove(0);
+    }
+    if tail.len() < history::LEAK_MIN_SAMPLES {
+        return (false, 0.0);
+    }
+    let grew = (tail.last().unwrap() - tail.first().unwrap()).max(0.0);
+    let ups = tail.windows(2).filter(|w| w[1] > w[0]).count();
+    let pairs = tail.len() - 1;
+    let over = grew >= floor && (ups as f64 / pairs as f64) >= fraction;
+    (over, grew)
+}
+
 /// Judge the per-process thresholds the record file actually carries —
 /// cpu (%), memory (MB), io (MB/s), the RSS-leak suspicion, the
-/// self-baseline deviation, and the fd/thread counts (fd when the
-/// recording came from a --record-fds session, threads on every
-/// recording from this version) — per identity, tick by tick. The same
-/// episode shape as the machine replay (streaks, fire estimates,
-/// never-fired spikes); the identity rides the episode so the report
-/// names the process, not just the metric. The thresholds whose columns
-/// a recording never carries (per-pid connections, per-process TCP, the
-/// baseline file, the edge watchers, the container scopes, the fd/thread
-/// leak siblings) come back in the not-judgeable list when armed.
+/// self-baseline deviation, the fd/thread counts (fd when the recording
+/// came from a --record-fds session, threads on every recording from
+/// this version) and all three leak siblings (rss / fd / thread — the
+/// fd leak needs the fd column, the thread leak rides any recording) —
+/// per identity, tick by tick. The same episode shape as the machine
+/// replay (streaks, fire estimates, never-fired spikes); the identity
+/// rides the episode so the report names the process, not just the
+/// metric. The thresholds whose columns a recording never carries
+/// (per-pid connections, per-process TCP, the baseline file, the edge
+/// watchers, the container scopes) come back in the not-judgeable list
+/// when armed.
 pub(crate) fn replay_process_check(
     samples: &[ProcSample],
     cli: &cli::Cli,
@@ -4466,6 +4494,8 @@ pub(crate) fn replay_process_check(
     let mut out: Vec<ReplayEpisode> = Vec::new();
     let mut io_seen = false;
     let mut leak_seen = false;
+    let mut fd_leak_seen = false;
+    let mut thr_leak_seen = false;
     let mut dev_seen = false;
     let mut fd_seen = false;
     let mut thr_seen = false;
@@ -4477,12 +4507,16 @@ pub(crate) fn replay_process_check(
         let mut mem = EpisodeTrack::new(false);
         let mut io = EpisodeTrack::new(false);
         let mut leak = EpisodeTrack::new(false);
+        let mut fd_leak = EpisodeTrack::new(false);
+        let mut thr_leak = EpisodeTrack::new(false);
         let mut fds = EpisodeTrack::new(false);
         let mut thr = EpisodeTrack::new(false);
         let mut dev = EpisodeTrack::new(false);
-        // the leak detector's trailing window: the same ≤60-sample span
-        // the live sentinel keeps per pid
+        // the three leak detectors' trailing windows: the same ≤60-sample
+        // spans the live sentinels keep per pid
         let mut rss_tail: Vec<f64> = Vec::new();
+        let mut fd_tail: Vec<f64> = Vec::new();
+        let mut thr_tail: Vec<f64> = Vec::new();
         // the deviation sentinel's own trailing window (the current
         // reading rides in it — the median can't be dragged by the burst
         // itself until half the window turns over, live and replay alike)
@@ -4528,29 +4562,70 @@ pub(crate) fn replay_process_check(
                     }
                 }
             }
-            // the leak suspicion runs on the identity's trailing rss
-            // window with the live detector's exact arithmetic: growth
-            // floor over ≤60 samples (≥8 to judge), rising ≥70% of the
-            // time; the episode's peak is the worst growth seen
+            // the three leak siblings share the live detector's exact
+            // arithmetic: a trailing window (≤cap samples, ≥8 to judge),
+            // growth over the floor rising ≥70% of the time; the
+            // episode's peak is the worst growth seen
             if let Some(min_mb) = cli.alert_leak {
                 if let Some(mb) = s.rss_mb {
-                    rss_tail.push(mb);
-                    if rss_tail.len() > history::LEAK_SAMPLES {
-                        rss_tail.remove(0);
-                    }
-                    let mut over = false;
-                    let mut grew = 0.0f64;
+                    let (over, grew) = leak_tick(
+                        &mut rss_tail,
+                        mb,
+                        history::LEAK_SAMPLES,
+                        min_mb,
+                        history::LEAK_FRACTION,
+                    );
                     if rss_tail.len() >= history::LEAK_MIN_SAMPLES {
                         leak_seen = true;
-                        grew = rss_tail.last().unwrap() - rss_tail.first().unwrap();
-                        let ups = rss_tail.windows(2).filter(|w| w[1] > w[0]).count();
-                        let pairs = rss_tail.len() - 1;
-                        over =
-                            grew >= min_mb && (ups as f64 / pairs as f64) >= history::LEAK_FRACTION;
                     }
                     if let Some(e) = leak.feed(s.at, over, grew, dt) {
                         out.push(ReplayEpisode {
                             sentinel: "process leak".into(),
+                            identity: Some(identity.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
+            // the fd sibling judges recordings that carry fd counts
+            // (the --record-fds sessions); the thread sibling judges any
+            // recording from this version
+            if let Some(min_fds) = cli.alert_fd_leak {
+                if let Some(n) = s.fd {
+                    let (over, grew) = leak_tick(
+                        &mut fd_tail,
+                        n as f64,
+                        history::FD_LEAK_SAMPLES,
+                        min_fds,
+                        history::FD_LEAK_FRACTION,
+                    );
+                    if fd_tail.len() >= history::LEAK_MIN_SAMPLES {
+                        fd_leak_seen = true;
+                    }
+                    if let Some(e) = fd_leak.feed(s.at, over, grew, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: "process fd leak".into(),
+                            identity: Some(identity.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
+            if let Some(min_thr) = cli.alert_thr_leak {
+                if let Some(n) = s.threads {
+                    let (over, grew) = leak_tick(
+                        &mut thr_tail,
+                        n as f64,
+                        history::THR_LEAK_SAMPLES,
+                        min_thr,
+                        history::THR_LEAK_FRACTION,
+                    );
+                    if thr_tail.len() >= history::LEAK_MIN_SAMPLES {
+                        thr_leak_seen = true;
+                    }
+                    if let Some(e) = thr_leak.feed(s.at, over, grew, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: "process thread leak".into(),
                             identity: Some(identity.clone()),
                             ..e
                         });
@@ -4624,6 +4699,8 @@ pub(crate) fn replay_process_check(
             ("process memory", &mut mem),
             ("process io", &mut io),
             ("process leak", &mut leak),
+            ("process fd leak", &mut fd_leak),
+            ("process thread leak", &mut thr_leak),
             ("process deviation", &mut dev),
             ("process fds", &mut fds),
             ("process threads", &mut thr),
@@ -4647,6 +4724,12 @@ pub(crate) fn replay_process_check(
     if cli.alert_leak.is_some() && !leak_seen {
         not_judgeable.push("--alert-leak");
     }
+    if cli.alert_fd_leak.is_some() && !fd_leak_seen {
+        not_judgeable.push("--alert-fd-leak");
+    }
+    if cli.alert_thr_leak.is_some() && !thr_leak_seen {
+        not_judgeable.push("--alert-thr-leak");
+    }
     // the deviation window needs some identity with ≥12 cpu samples;
     // the fd/thread thresholds need a recording that carries counts
     if cli.alert_deviation.is_some() && !dev_seen {
@@ -4660,8 +4743,8 @@ pub(crate) fn replay_process_check(
     }
     // the columns a record file never carries: per-pid connection counts
     // (the socket sweep is heavy), per-process TCP rates, the baseline
-    // file, the edge watchers, the container scopes and the fd/thread
-    // leak siblings — armed means named, not silently swallowed
+    // file, the edge watchers and the container scopes — armed means
+    // named, not silently swallowed
     for (armed, name) in [
         (cli.alert_conn.is_some(), "--alert-conn"),
         (cli.alert_net_per_proc.is_some(), "--alert-net-per-proc"),
@@ -4671,8 +4754,6 @@ pub(crate) fn replay_process_check(
         (cli.alert_container, "--alert-container"),
         (cli.alert_container_cpu.is_some(), "--alert-container-cpu"),
         (cli.alert_container_mem_pct.is_some(), "--alert-container-mem-pct"),
-        (cli.alert_fd_leak.is_some(), "--alert-fd-leak"),
-        (cli.alert_thr_leak.is_some(), "--alert-thr-leak"),
     ] {
         if armed {
             not_judgeable.push(name);
@@ -7453,6 +7534,8 @@ fn main() {
                 cli.alert_mem.is_some(),
                 cli.alert_io.is_some(),
                 cli.alert_leak.is_some(),
+                cli.alert_fd_leak.is_some(),
+                cli.alert_thr_leak.is_some(),
                 cli.alert_deviation.is_some(),
                 cli.alert_fd.is_some(),
                 cli.alert_threads.is_some(),
@@ -7461,7 +7544,7 @@ fn main() {
             .any(|a| a);
             if !any_machine_armed && !any_process_armed {
                 eprintln!(
-                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-deviation judge the process rows; --alert-fd/--alert-threads judge recordings that carry the fd/thread columns — record with --record-fds); the other --alert-* sentinels have no column in a record file and can't replay"
+                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation judge the process rows; --alert-fd/--alert-threads judge recordings that carry the fd/thread columns — record with --record-fds); the other --alert-* sentinels have no column in a record file and can't replay"
                 );
                 std::process::exit(4);
             }
@@ -11518,6 +11601,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert_eq!(
             nj,
             [
+                "--alert-fd-leak",
+                "--alert-thr-leak",
                 "--alert-fd",
                 "--alert-threads",
                 "--alert-conn",
@@ -11528,8 +11613,6 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 "--alert-container",
                 "--alert-container-cpu",
                 "--alert-container-mem-pct",
-                "--alert-fd-leak",
-                "--alert-thr-leak",
             ],
             "{nj:?}"
         );
@@ -11623,6 +11706,66 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let text = render::render_replay_check(&eps, &p, None);
         assert!(text.contains("⚠ process leak · leaker (pid 5)"), "{text}");
         assert!(text.contains("peak +65.0MB"), "{text}");
+    }
+
+    #[test]
+    fn replay_process_check_judges_the_fd_and_thread_leak_siblings() {
+        let cli = |args: &[&str]| cli::Cli::parse_from(["witr"].iter().chain(args.iter()).copied());
+        // the fd sibling: a handle count climbing +20/tick for 14 ticks —
+        // the window arms once 8 samples sit and growth 140 clears the
+        // 64-fd floor; the thread sibling: +2/tick clears the 16-thread
+        // floor a tick later (14 < 16 at the first judging window)
+        let mut samples: Vec<ProcSample> = (0..14)
+            .map(|i| ProcSample {
+                fd: Some(100 + i as u64 * 20),
+                threads: Some(20 + i as u32 * 2),
+                ..proc_fixture(1_766_000_000 + i * 10, 21, "hoarder", 2.0, 50.0, 0.0)
+            })
+            .collect();
+        // a zigzag climber with the same total stays quiet, live and
+        // replay alike
+        samples.extend((0..14).map(|i| ProcSample {
+            fd: Some(if i % 2 == 0 { 100 } else { 200 }),
+            threads: Some(20),
+            ..proc_fixture(1_766_000_000 + i * 10, 22, "zigzag", 2.0, 50.0, 0.0)
+        }));
+        let c = cli(&["--agg", "x", "--check", "--alert-fd-leak", "64", "--alert-thr-leak", "16"]);
+        let (episodes, nj) = replay_process_check(&samples, &c);
+        assert_eq!(episodes.len(), 2, "{episodes:?}");
+        assert!(nj.is_empty(), "{nj:?}");
+        assert_eq!(episodes[0].sentinel, "process fd leak");
+        assert_eq!(episodes[0].identity.as_deref(), Some("hoarder (pid 21)"));
+        assert_eq!(episodes[0].start, 1_766_000_070);
+        assert_eq!(episodes[0].ticks, 7);
+        assert_eq!(episodes[0].fire, Some(1_766_000_110));
+        assert_eq!(episodes[0].peak, 260.0);
+        assert_eq!(episodes[1].sentinel, "process thread leak");
+        assert_eq!(episodes[1].start, 1_766_000_080, "the thread floor clears a tick later");
+        assert_eq!(episodes[1].ticks, 6);
+        assert_eq!(episodes[1].peak, 26.0);
+
+        // recordings without the columns name the armed siblings
+        let plain: Vec<ProcSample> = (0..14)
+            .map(|i| proc_fixture(1_766_000_000 + i * 10, 23, "old", 2.0, 50.0, 0.0))
+            .collect();
+        let (episodes, nj) = replay_process_check(&plain, &c);
+        assert!(episodes.is_empty());
+        assert_eq!(nj, ["--alert-fd-leak", "--alert-thr-leak"], "{nj:?}");
+
+        // the fd sibling's growth renders as a plain +count
+        let p = render::Painter::new(false);
+        let eps = [ReplayEpisode {
+            sentinel: "process fd leak".into(),
+            start: 1_766_000_070,
+            fire: Some(1_766_000_110),
+            end: 1_766_000_130,
+            ticks: 7,
+            peak: 260.0,
+            identity: Some("hoarder (pid 21)".into()),
+        }];
+        let text = render::render_replay_check(&eps, &p, None);
+        assert!(text.contains("⚠ process fd leak · hoarder (pid 21)"), "{text}");
+        assert!(text.contains("peak +260"), "{text}");
     }
 
     #[test]

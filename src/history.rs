@@ -2779,15 +2779,16 @@ pub(crate) const LEAK_MB: f64 = 20.0;
 pub(crate) const LEAK_FRACTION: f64 = 0.7;
 /// FD leak suspicion: same shape, on the open-descriptor count. Growth is
 /// in fds (a socket-per-request service that never closes them climbs
-/// steadily; a healthy one oscillates).
-const FD_LEAK_SAMPLES: usize = 60; // ~5 min at the 3s TUI refresh
-const FD_LEAK_GROWTH: f64 = 64.0;
-const FD_LEAK_FRACTION: f64 = 0.7;
+/// steadily; a healthy one oscillates). `pub(crate)` — the recording
+/// replay judges with the same numbers.
+pub(crate) const FD_LEAK_SAMPLES: usize = 60; // ~5 min at the 3s TUI refresh
+pub(crate) const FD_LEAK_GROWTH: f64 = 64.0;
+pub(crate) const FD_LEAK_FRACTION: f64 = 0.7;
 /// Thread leak suspicion: same shape on the kernel thread count. Sixteen
 /// steady new threads over ~5 min is a leak; healthy thread pools oscillate.
-const THR_LEAK_SAMPLES: usize = 60;
-const THR_LEAK_GROWTH: f64 = 16.0;
-const THR_LEAK_FRACTION: f64 = 0.7;
+pub(crate) const THR_LEAK_SAMPLES: usize = 60;
+pub(crate) const THR_LEAK_GROWTH: f64 = 16.0;
+pub(crate) const THR_LEAK_FRACTION: f64 = 0.7;
 
 #[derive(Default, Clone)]
 struct RestartState {

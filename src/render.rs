@@ -1297,7 +1297,8 @@ pub fn render_replay_check(
         // units follow the sentinel: eta reads in hours, net's and the
         // per-process io peaks are stored MB/s, mem a percent, the
         // process cpu peak a percent, process memory megabytes, the
-        // leak peak the window's growth in MB, the rest plain counts
+        // the leak peaks are the window's growth (MB for rss, plain
+        // counts for the fd/thread siblings), the rest plain counts
         let value = if e.sentinel == "mem-eta" {
             format!("{:.1}h", e.peak)
         } else if e.sentinel == "net" || e.sentinel == "process io" {
@@ -1308,6 +1309,8 @@ pub fn render_replay_check(
             format!("{:.0}MB", e.peak)
         } else if e.sentinel == "process leak" {
             format!("+{:.1}MB", e.peak)
+        } else if e.sentinel == "process fd leak" || e.sentinel == "process thread leak" {
+            format!("+{:.0}", e.peak)
         } else if e.sentinel == "process deviation" {
             format!("{:.1}×", e.peak)
         } else {
