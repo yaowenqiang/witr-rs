@@ -3750,6 +3750,13 @@ pub(crate) fn port_alert_picks(
     out
 }
 
+/// The per-pid tallies the opt-in recording flags capture — `None`
+/// when the flag is off, which just leaves the column empty.
+struct RecordTallies<'a> {
+    fds: Option<&'a HashMap<Pid, u64>>,
+    conns: Option<&'a HashMap<Pid, u64>>,
+}
+
 /// `--record` writer: appends one CSV row per process per --watch tick.
 /// The header is written once at creation; rows leave out metrics the
 /// platform doesn't report (empty cells), so the file stays loadable.
@@ -3916,7 +3923,7 @@ impl RecordWriter {
         if !jsonl {
             let header = "timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,\
                  sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,\
-                 fd_count,threads";
+                 fd_count,threads,conn_count";
             writeln!(f, "{header}")?;
             written = header.len() as u64 + 1;
         }
@@ -3930,7 +3937,7 @@ impl RecordWriter {
         stats: Option<&crate::platform::SystemStats>,
         net_bps: Option<f64>,
         waterlines: &RecordWaterlines,
-        fds: Option<&HashMap<Pid, u64>>,
+        tallies: &RecordTallies,
     ) {
         self.rotate_if_over_cap();
         let Some(file) = self.file.as_mut() else {
@@ -3959,8 +3966,9 @@ impl RecordWriter {
                             || p.io_write_bytes.is_some())
                         .then_some(io_w),
                         "gpu_sm_pct": p.gpu_sm_pct,
-                        "fd_count": fds.and_then(|m| m.get(&p.pid)),
+                        "fd_count": tallies.fds.and_then(|m| m.get(&p.pid)),
                         "threads": p.threads,
+                        "conn_count": tallies.conns.and_then(|m| m.get(&p.pid)),
                     })
                 })
                 .collect();
@@ -4002,16 +4010,22 @@ impl RecordWriter {
                 .unwrap_or_default();
             // fd_count stays empty unless --record-fds armed this session;
             // threads ride every row (already on the process table)
-            let fd = fds
+            let fd = tallies
+                .fds
                 .and_then(|m| m.get(&p.pid))
                 .map(|n| n.to_string())
                 .unwrap_or_default();
             let thr = p.threads.map(|t| t.to_string()).unwrap_or_default();
+            let cn = tallies
+                .conns
+                .and_then(|m| m.get(&p.pid))
+                .map(|n| n.to_string())
+                .unwrap_or_default();
             let _ = writeln!(
                 file,
                 // the eight sys_* cells stay empty on process rows; the
-                // fd/thread columns trail (columns only ever append)
-                "{},{},{},{},{},{},{},{},{},,,,,,,,,{},{}",
+                // fd/thread/conn columns trail (columns only ever append)
+                "{},{},{},{},{},{},{},{},{},,,,,,,,,{},{},{}",
                 ts,
                 p.pid,
                 render::csv_field(p.user.as_deref().unwrap_or("-")),
@@ -4023,6 +4037,7 @@ impl RecordWriter {
                 p.gpu_sm_pct.map(|g| g.to_string()).unwrap_or_default(),
                 fd,
                 thr,
+                cn,
             );
         }
         // the machine's own row: cpu_pct/rss_mb reuse their columns (whole-
@@ -4035,7 +4050,7 @@ impl RecordWriter {
             };
             let _ = writeln!(
                 file,
-                "{},_system,-,system,{},{},,,,{},{},{},{},{},{},{},{},,",
+                "{},_system,-,system,{},{},,,,{},{},{},{},{},{},{},{},,,",
                 ts,
                 s.cpu_percent.map(|c| format!("{c:.1}")).unwrap_or_default(),
                 s.mem_used_mb.map(|mb| mb.to_string()).unwrap_or_default(),
@@ -4194,6 +4209,9 @@ pub(crate) struct ProcSample {
     /// Kernel thread count — free (already on the process table), so
     /// every recording from this version carries it.
     pub(crate) threads: Option<u32>,
+    /// Established-connection count — recorded only when `--record-conns`
+    /// armed (a full socket sweep per tick is not free).
+    pub(crate) conn: Option<u64>,
 }
 
 /// The per-process rows of a record file (either format). Empty when the
@@ -4466,17 +4484,17 @@ pub(crate) fn leak_tick(
 
 /// Judge the per-process thresholds the record file actually carries —
 /// cpu (%), memory (MB), io (MB/s), the RSS-leak suspicion, the
-/// self-baseline deviation, the fd/thread counts (fd when the recording
-/// came from a --record-fds session, threads on every recording from
-/// this version) and all three leak siblings (rss / fd / thread — the
-/// fd leak needs the fd column, the thread leak rides any recording) —
+/// self-baseline deviation, the fd/thread/connection counts (fd/conn
+/// when the recording came from a --record-fds / --record-conns
+/// session, threads on every recording from this version) and all three
+/// leak siblings (rss / fd / thread — the fd leak needs the fd column,
+/// the thread leak rides any recording) —
 /// per identity, tick by tick. The same episode shape as the machine
 /// replay (streaks, fire estimates, never-fired spikes); the identity
 /// rides the episode so the report names the process, not just the
 /// metric. The thresholds whose columns a recording never carries
-/// (per-pid connections, per-process TCP, the baseline file, the edge
-/// watchers, the container scopes) come back in the not-judgeable list
-/// when armed.
+/// (per-process TCP rates, the baseline file, the edge watchers, the
+/// container scopes) come back in the not-judgeable list when armed.
 pub(crate) fn replay_process_check(
     samples: &[ProcSample],
     cli: &cli::Cli,
@@ -4499,6 +4517,7 @@ pub(crate) fn replay_process_check(
     let mut dev_seen = false;
     let mut fd_seen = false;
     let mut thr_seen = false;
+    let mut conn_seen = false;
     for ((pid, name), ticks) in rows {
         let mut group = ticks;
         group.sort_by_key(|s| s.at);
@@ -4511,6 +4530,7 @@ pub(crate) fn replay_process_check(
         let mut thr_leak = EpisodeTrack::new(false);
         let mut fds = EpisodeTrack::new(false);
         let mut thr = EpisodeTrack::new(false);
+        let mut conns = EpisodeTrack::new(false);
         let mut dev = EpisodeTrack::new(false);
         // the three leak detectors' trailing windows: the same ≤60-sample
         // spans the live sentinels keep per pid
@@ -4693,6 +4713,20 @@ pub(crate) fn replay_process_check(
                     }
                 }
             }
+            // the connection sibling judges recordings that carry counts
+            // (the --record-conns sessions); plain counts, plain threshold
+            if let Some(limit) = cli.alert_conn {
+                if let Some(n) = s.conn {
+                    conn_seen = true;
+                    if let Some(e) = conns.feed(s.at, n > limit, n as f64, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: "process conns".into(),
+                            identity: Some(identity.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
         }
         for (sentinel, track) in [
             ("process cpu", &mut cpu),
@@ -4704,6 +4738,7 @@ pub(crate) fn replay_process_check(
             ("process deviation", &mut dev),
             ("process fds", &mut fds),
             ("process threads", &mut thr),
+            ("process conns", &mut conns),
         ] {
             if let Some(e) = track.close(dt) {
                 out.push(ReplayEpisode {
@@ -4741,12 +4776,13 @@ pub(crate) fn replay_process_check(
     if cli.alert_threads.is_some() && !thr_seen {
         not_judgeable.push("--alert-threads");
     }
-    // the columns a record file never carries: per-pid connection counts
-    // (the socket sweep is heavy), per-process TCP rates, the baseline
-    // file, the edge watchers and the container scopes — armed means
-    // named, not silently swallowed
+    if cli.alert_conn.is_some() && !conn_seen {
+        not_judgeable.push("--alert-conn");
+    }
+    // the columns a record file never carries: per-process TCP rates
+    // (the ss sweep is heavy), the baseline file, the edge watchers and
+    // the container scopes — armed means named, not silently swallowed
     for (armed, name) in [
-        (cli.alert_conn.is_some(), "--alert-conn"),
         (cli.alert_net_per_proc.is_some(), "--alert-net-per-proc"),
         (cli.alert_baseline.is_some(), "--alert-baseline"),
         (cli.alert_exe_changed, "--alert-exe-changed"),
@@ -5305,6 +5341,7 @@ pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
                 // absent headers read None (files from every version load)
                 let fd_col = col("fd_count");
                 let thr_col = col("threads");
+                let conn_col = col("conn_count");
                 for line in lines {
                     let f: Vec<&str> = line.split(',').collect();
                     if f.len() <= t.max(pid) || f[pid] == "_system" {
@@ -5354,6 +5391,9 @@ pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
                             .and_then(|i| f.get(i))
                             .and_then(|v| v.trim().parse().ok()),
                         threads: thr_col
+                            .and_then(|i| f.get(i))
+                            .and_then(|v| v.trim().parse().ok()),
+                        conn: conn_col
                             .and_then(|i| f.get(i))
                             .and_then(|v| v.trim().parse().ok()),
                     });
@@ -5434,6 +5474,7 @@ pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
                         .get("threads")
                         .and_then(|x| x.as_u64())
                         .map(|t| t as u32),
+                    conn: p.get("conn_count").and_then(|x| x.as_u64()),
                 });
             }
         }
@@ -7539,12 +7580,13 @@ fn main() {
                 cli.alert_deviation.is_some(),
                 cli.alert_fd.is_some(),
                 cli.alert_threads.is_some(),
+                cli.alert_conn.is_some(),
             ]
             .into_iter()
             .any(|a| a);
             if !any_machine_armed && !any_process_armed {
                 eprintln!(
-                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation judge the process rows; --alert-fd/--alert-threads judge recordings that carry the fd/thread columns — record with --record-fds); the other --alert-* sentinels have no column in a record file and can't replay"
+                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation judge the process rows; --alert-fd/--alert-threads/--alert-conn judge recordings that carry the fd/thread/conn columns — record with --record-fds/--record-conns); the other --alert-* sentinels have no column in a record file and can't replay"
                 );
                 std::process::exit(4);
             }
@@ -9790,7 +9832,25 @@ fn main() {
                     }),
                 };
                     let fds = if cli.record_fds { platform.fd_counts() } else { None };
-                    w.append(&procs, &hist, stats.as_ref(), net_bps, &waterlines, fds.as_ref());
+                    let conns = if cli.record_conns {
+                        platform
+                            .list_all_sockets()
+                            .map(|s| tui::established_per_pid(&s))
+                            .ok()
+                    } else {
+                        None
+                    };
+                    w.append(
+                        &procs,
+                        &hist,
+                        stats.as_ref(),
+                        net_bps,
+                        &waterlines,
+                        &RecordTallies {
+                            fds: fds.as_ref(),
+                            conns: conns.as_ref(),
+                        },
+                    );
                 }
                 // --alert-net-per-proc: feed this tick's ss sweep into the
                 // persistent history so per-pid rates exist to compare
@@ -10733,6 +10793,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 io_bps: None,
                 fd: None,
                 threads: None,
+                conn: None,
             };
         // ticks 10s apart; hog bursts 90% for three ticks then vanishes;
         // idler sits at 2% for all four
@@ -10818,6 +10879,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 io_bps: None,
                 fd: None,
                 threads: None,
+                conn: None,
             };
         let samples = vec![
             // alice runs two processes: 90% + 10% at t0, both 200M
@@ -10869,10 +10931,10 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // io rides the user rollup too: alice's two processes both write,
         // the tick sum doubles; bob carries no readings → absent cells
         let io_samples = vec![
-            ProcSample { at: 0, pid: 1, name: "a".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(1_000_000.0), fd: None, threads: None },
-            ProcSample { at: 0, pid: 2, name: "b".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(3_000_000.0), fd: None, threads: None },
-            ProcSample { at: 0, pid: 3, name: "c".into(), cpu: None, rss_mb: None, user: Some("bob".into()), io_bps: None, fd: None, threads: None },
-            ProcSample { at: 10, pid: 1, name: "a".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(2_000_000.0), fd: None, threads: None },
+            ProcSample { at: 0, pid: 1, name: "a".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(1_000_000.0), fd: None, threads: None, conn: None },
+            ProcSample { at: 0, pid: 2, name: "b".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(3_000_000.0), fd: None, threads: None, conn: None },
+            ProcSample { at: 0, pid: 3, name: "c".into(), cpu: None, rss_mb: None, user: Some("bob".into()), io_bps: None, fd: None, threads: None, conn: None },
+            ProcSample { at: 10, pid: 1, name: "a".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(2_000_000.0), fd: None, threads: None, conn: None },
         ];
         let rows = aggregate_record_by_user(&io_samples, crate::cli::TopMetric::Io, 5);
         assert_eq!(rows[0].user, "alice");
@@ -10895,6 +10957,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             io_bps: io,
             fd: None,
             threads: None,
+            conn: None,
         };
         // base: oldjob busy, idler idling
         let base: Vec<ProcSample> = (0..6)
@@ -11522,6 +11585,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             io_bps: Some(io_bps),
             fd: None,
             threads: None,
+            conn: None,
         }
     }
 
@@ -11719,6 +11783,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             .map(|i| ProcSample {
                 fd: Some(100 + i as u64 * 20),
                 threads: Some(20 + i as u32 * 2),
+                conn: None,
                 ..proc_fixture(1_766_000_000 + i * 10, 21, "hoarder", 2.0, 50.0, 0.0)
             })
             .collect();
@@ -11727,6 +11792,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         samples.extend((0..14).map(|i| ProcSample {
             fd: Some(if i % 2 == 0 { 100 } else { 200 }),
             threads: Some(20),
+            conn: None,
             ..proc_fixture(1_766_000_000 + i * 10, 22, "zigzag", 2.0, 50.0, 0.0)
         }));
         let c = cli(&["--agg", "x", "--check", "--alert-fd-leak", "64", "--alert-thr-leak", "16"]);
@@ -11766,6 +11832,56 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let text = render::render_replay_check(&eps, &p, None);
         assert!(text.contains("⚠ process fd leak · hoarder (pid 21)"), "{text}");
         assert!(text.contains("peak +260"), "{text}");
+    }
+
+    #[test]
+    fn replay_process_check_judges_the_conn_column() {
+        let cli = |args: &[&str]| cli::Cli::parse_from(["witr"].iter().chain(args.iter()).copied());
+        // a connection stacker: counts over the threshold for 6 ticks
+        // (fires); a quiet process below it throughout
+        let mut samples: Vec<ProcSample> = (0..6)
+            .map(|i| ProcSample {
+                conn: Some(80 + i as u64 * 10),
+                ..proc_fixture(1_766_000_000 + i * 10, 31, "stacker", 2.0, 50.0, 0.0)
+            })
+            .collect();
+        samples.extend((0..6).map(|i| ProcSample {
+            conn: Some(5),
+            ..proc_fixture(1_766_000_000 + i * 10, 32, "quiet", 2.0, 50.0, 0.0)
+        }));
+        let c = cli(&["--agg", "x", "--check", "--alert-conn", "50"]);
+        let (episodes, nj) = replay_process_check(&samples, &c);
+        assert_eq!(episodes.len(), 1, "{episodes:?}");
+        assert!(nj.is_empty(), "{nj:?}");
+        assert_eq!(episodes[0].sentinel, "process conns");
+        assert_eq!(episodes[0].identity.as_deref(), Some("stacker (pid 31)"));
+        assert_eq!(episodes[0].start, 1_766_000_000);
+        assert_eq!(episodes[0].fire, Some(1_766_000_040));
+        assert_eq!(episodes[0].ticks, 6);
+        assert_eq!(episodes[0].peak, 130.0);
+
+        // a recording without the column (the default shape) names it
+        let plain: Vec<ProcSample> = (0..6)
+            .map(|i| proc_fixture(1_766_000_000 + i * 10, 33, "old", 2.0, 50.0, 0.0))
+            .collect();
+        let (episodes, nj) = replay_process_check(&plain, &c);
+        assert!(episodes.is_empty());
+        assert_eq!(nj, ["--alert-conn"], "{nj:?}");
+
+        // the counts render plain
+        let p = render::Painter::new(false);
+        let eps = [ReplayEpisode {
+            sentinel: "process conns".into(),
+            start: 1_766_000_000,
+            fire: Some(1_766_000_040),
+            end: 1_766_000_050,
+            ticks: 6,
+            peak: 130.0,
+            identity: Some("stacker (pid 31)".into()),
+        }];
+        let text = render::render_replay_check(&eps, &p, None);
+        assert!(text.contains("⚠ process conns · stacker (pid 31)"), "{text}");
+        assert!(text.contains("peak 130"), "{text}");
     }
 
     #[test]
@@ -11836,12 +11952,14 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             .map(|i| ProcSample {
                 fd: Some(410 + i as u64 * 20),
                 threads: Some(2),
+                conn: None,
                 ..proc_fixture(1_766_000_000 + i * 10, 11, "hoarder", 2.0, 50.0, 0.0)
             })
             .collect();
         samples.extend((0..6).map(|i| ProcSample {
             fd: Some(10),
             threads: if i < 3 { Some(60) } else { Some(2) },
+            conn: None,
             ..proc_fixture(1_766_000_000 + i * 10, 12, "spawner", 2.0, 50.0, 0.0)
         }));
         let c = cli(&["--agg", "x", "--check", "--alert-fd", "400", "--alert-threads", "50"]);
@@ -11886,13 +12004,14 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
     fn record_parser_reads_fd_and_thread_columns_and_old_files() {
         // the new 19-column shape parses both new columns
         let csv = "\
-timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,fd_count,threads
-1700000000,7,root,hoarder,2.0,50,0,0,,1.0,40.0,82,0,0,0,,,412,34
+timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,fd_count,threads,conn_count
+1700000000,7,root,hoarder,2.0,50,0,0,,1.0,40.0,82,0,0,0,,,412,34,9
 ";
         let s = parse_record_processes(csv);
         assert_eq!(s.len(), 1, "{} rows", s.len());
         assert_eq!(s[0].fd, Some(412));
         assert_eq!(s[0].threads, Some(34));
+        assert_eq!(s[0].conn, Some(9));
 
         // an old 17-column file (pre-fd/threads) still loads, both None
         let old = "\
@@ -11903,14 +12022,15 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert_eq!(s.len(), 1, "{} rows", s.len());
         assert_eq!(s[0].fd, None);
         assert_eq!(s[0].threads, None);
+        assert_eq!(s[0].conn, None);
 
         // the JSONL envelope carries both keys
         let jsonl = "\
-{\"schema_version\":1,\"generated_at\":1700000000,\"process_count\":1,\"system\":null,\"processes\":[{\"pid\":9,\"name\":\"beacon\",\"cpu_pct\":12.5,\"fd_count\":88,\"threads\":7}]}
+{\"schema_version\":1,\"generated_at\":1700000000,\"process_count\":1,\"system\":null,\"processes\":[{\"pid\":9,\"name\":\"beacon\",\"cpu_pct\":12.5,\"fd_count\":88,\"threads\":7,\"conn_count\":3}]}
 ";
         let s = parse_record_processes(jsonl);
         assert_eq!(s.len(), 1, "{} rows", s.len());
-        assert_eq!((s[0].fd, s[0].threads), (Some(88), Some(7)));
+        assert_eq!((s[0].fd, s[0].threads, s[0].conn), (Some(88), Some(7), Some(3)));
     }
 
     #[test]
@@ -11964,6 +12084,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             io_bps: io,
             fd: None,
             threads: None,
+            conn: None,
         };
         // hammer: 10 MB/s for 3 ticks; drizzler: 1 MB/s for 6 ticks
         let samples = vec![
@@ -12043,6 +12164,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             io_bps: None,
             fd: None,
             threads: None,
+            conn: None,
         };
         let samples = vec![
             sample(100, 1, "idle", 1.0),
@@ -12464,8 +12586,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let mut w = RecordWriter::create_with_cap(path.to_str().unwrap(), Some(1)).unwrap();
         let hist = history::History::new();
         let procs = vec![proc(3, "worker", None, None)];
-        w.append(&procs, &hist, None, None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, None);
-        w.append(&procs, &hist, None, None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, None);
+        w.append(&procs, &hist, None, None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, &RecordTallies { fds: None, conns: None });
+        w.append(&procs, &hist, None, None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, &RecordTallies { fds: None, conns: None });
         let rotated = path.with_file_name(format!(
             "{}.1",
             path.file_name().unwrap().to_str().unwrap()
@@ -12526,22 +12648,22 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             mem_total_mb: Some(16384),
             ..Default::default()
         };
-        w.append(&procs, &hist, Some(&stats), None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, None);
+        w.append(&procs, &hist, Some(&stats), None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, &RecordTallies { fds: None, conns: None });
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
             "timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,\
              sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,\
-             fd_count,threads"
+             fd_count,threads,conn_count"
         );
         assert_eq!(lines.len(), 3, "header + process row + _system row");
         let row = lines[1];
         // first sample: no cpu/io deltas yet → empty cells; rss 2048 KiB → 2
-        // (process rows carry 19 columns now — the eight sys_* cells stay
-        // empty, fd/threads trail)
+        // (process rows carry 20 columns now — the eight sys_* cells stay
+        // empty, fd/threads/conn trail)
         let fields: Vec<&str> = row.split(',').collect();
-        assert_eq!(fields.len(), 19, "{row}");
+        assert_eq!(fields.len(), 20, "{row}");
         // the machine row carries the new waterline columns too
         let sys_row = lines[2];
         let sys_fields: Vec<&str> = sys_row.split(',').collect();
@@ -12565,7 +12687,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // the machine's own row: load, mem pct (4096/16384 = 25) and the
         // visible count land in the sys_* columns; no net rate on tick one
         let sys: Vec<&str> = lines[2].split(',').collect();
-        assert_eq!(sys.len(), 19, "{}", lines[2]);
+        assert_eq!(sys.len(), 20, "{}", lines[2]);
         assert_eq!(sys[1], "_system");
         assert_eq!(sys[4], "", "machine cpu is a delta — empty on tick one");
         assert_eq!(sys[5], "4096", "used MB rides the rss column");
@@ -12578,9 +12700,9 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         );
         assert_eq!(sys[16], "", "no eta until the trend gate trusts: {}", lines[2]);
         assert_eq!(
-            (sys[17], sys[18]),
-            ("", ""),
-            "no --record-fds → empty fd cell; the fixture's threads ride None: {}",
+            (sys[17], sys[18], sys[19]),
+            ("", "", ""),
+            "no --record-fds/--record-conns → empty fd/conn cells; the fixture's threads ride None: {}",
             lines[2]
         );
         std::fs::remove_file(&path).ok();
@@ -12599,8 +12721,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             mem_total_mb: Some(16384),
             ..Default::default()
         };
-        w.append(&procs, &hist, Some(&stats), Some(8_388_608.0), &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, None); // 8 MB/s
-        w.append(&procs, &hist, Some(&stats), None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, None);
+        w.append(&procs, &hist, Some(&stats), Some(8_388_608.0), &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, &RecordTallies { fds: None, conns: None }); // 8 MB/s
+        w.append(&procs, &hist, Some(&stats), None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, &RecordTallies { fds: None, conns: None });
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).ok();
         let pts = parse_record_system(&text).unwrap();
@@ -12716,8 +12838,8 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             mem_total_mb: Some(32768),
             ..Default::default()
         };
-        w.append(&procs, &hist, Some(&stats), Some(2_000_000.0), &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, None);
-        w.append(&procs, &hist, None, None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, None);
+        w.append(&procs, &hist, Some(&stats), Some(2_000_000.0), &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, &RecordTallies { fds: None, conns: None });
+        w.append(&procs, &hist, None, None, &RecordWaterlines { zombies: 0, dstates: 0, failed_units: 0, mem_eta_hours: None }, &RecordTallies { fds: None, conns: None });
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "one envelope per tick, no header");

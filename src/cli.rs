@@ -744,6 +744,15 @@ pub struct Cli {
     pub record_fds: bool,
 
     #[arg(
+        long = "record-conns",
+        help = t(
+            "配合 --record：每拍统计每个进程的已建立连接数写进 conn_count 列（每拍一次全表 socket 扫描——不便宜，按需开启）。让哨兵回放能判 --alert-conn：`witr-rs --watch 5 --record day.csv --record-conns` 采一晚，白天 `--agg day.csv --check --alert-conn 50` 复盘哪个服务在堆连接",
+            "With --record: tally each process's established connections into the conn_count column every tick (one full socket sweep per tick — not cheap, opt in). Lets the sentinel replay judge --alert-conn: record a night with `witr-rs --watch 5 --record day.csv --record-conns`, replay it in the morning with `--agg day.csv --check --alert-conn 50` to see which service was stacking connections"
+        )
+    )]
+    pub record_conns: bool,
+
+    #[arg(
         long = "export-grafana",
         value_name = "FILE",
         help = t(
