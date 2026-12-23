@@ -3923,7 +3923,7 @@ impl RecordWriter {
         if !jsonl {
             let header = "timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,\
                  sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,\
-                 fd_count,threads,conn_count";
+                 fd_count,threads,conn_count,net_bps";
             writeln!(f, "{header}")?;
             written = header.len() as u64 + 1;
         }
@@ -3969,6 +3969,7 @@ impl RecordWriter {
                         "fd_count": tallies.fds.and_then(|m| m.get(&p.pid)),
                         "threads": p.threads,
                         "conn_count": tallies.conns.and_then(|m| m.get(&p.pid)),
+                        "net_bps": hist.net_rate_of(p.pid),
                     })
                 })
                 .collect();
@@ -4021,11 +4022,15 @@ impl RecordWriter {
                 .and_then(|m| m.get(&p.pid))
                 .map(|n| n.to_string())
                 .unwrap_or_default();
+            // the net column fills only when a --record-net (or an armed
+            // --alert-net-per-proc) session feeds the ss sweep history
+            let net = hist.net_rate_of(p.pid).map(|r| format!("{r:.0}")).unwrap_or_default();
             let _ = writeln!(
                 file,
                 // the eight sys_* cells stay empty on process rows; the
-                // fd/thread/conn columns trail (columns only ever append)
-                "{},{},{},{},{},{},{},{},{},,,,,,,,,{},{},{}",
+                // fd/thread/conn/net columns trail (columns only ever
+                // append)
+                "{},{},{},{},{},{},{},{},{},,,,,,,,,{},{},{},{}",
                 ts,
                 p.pid,
                 render::csv_field(p.user.as_deref().unwrap_or("-")),
@@ -4038,6 +4043,7 @@ impl RecordWriter {
                 fd,
                 thr,
                 cn,
+                net,
             );
         }
         // the machine's own row: cpu_pct/rss_mb reuse their columns (whole-
@@ -4050,7 +4056,7 @@ impl RecordWriter {
             };
             let _ = writeln!(
                 file,
-                "{},_system,-,system,{},{},,,,{},{},{},{},{},{},{},{},,,",
+                "{},_system,-,system,{},{},,,,{},{},{},{},{},{},{},{},,,,",
                 ts,
                 s.cpu_percent.map(|c| format!("{c:.1}")).unwrap_or_default(),
                 s.mem_used_mb.map(|mb| mb.to_string()).unwrap_or_default(),
@@ -4212,6 +4218,10 @@ pub(crate) struct ProcSample {
     /// Established-connection count — recorded only when `--record-conns`
     /// armed (a full socket sweep per tick is not free).
     pub(crate) conn: Option<u64>,
+    /// Per-process TCP throughput (sent+received, bytes/s) — recorded
+    /// only when `--record-net` armed (an ss(8) sweep per tick is not
+    /// free), Linux only.
+    pub(crate) net_bps: Option<f64>,
 }
 
 /// The per-process rows of a record file (either format). Empty when the
@@ -4484,17 +4494,18 @@ pub(crate) fn leak_tick(
 
 /// Judge the per-process thresholds the record file actually carries —
 /// cpu (%), memory (MB), io (MB/s), the RSS-leak suspicion, the
-/// self-baseline deviation, the fd/thread/connection counts (fd/conn
-/// when the recording came from a --record-fds / --record-conns
-/// session, threads on every recording from this version) and all three
-/// leak siblings (rss / fd / thread — the fd leak needs the fd column,
-/// the thread leak rides any recording) —
+/// self-baseline deviation, the fd/thread/connection/TCP counts and
+/// rates (fd/conn/net when the recording came from a --record-fds /
+/// --record-conns / --record-net session, threads on every recording
+/// from this version) and all three leak siblings (rss / fd / thread —
+/// the fd leak needs the fd column, the thread leak rides any
+/// recording) —
 /// per identity, tick by tick. The same episode shape as the machine
 /// replay (streaks, fire estimates, never-fired spikes); the identity
 /// rides the episode so the report names the process, not just the
-/// metric. The thresholds whose columns a recording never carries
-/// (per-process TCP rates, the baseline file, the edge watchers, the
-/// container scopes) come back in the not-judgeable list when armed.
+/// metric. The thresholds whose columns a recording never carries (the
+/// baseline file, the edge watchers, the container scopes) come back in
+/// the not-judgeable list when armed.
 pub(crate) fn replay_process_check(
     samples: &[ProcSample],
     cli: &cli::Cli,
@@ -4518,6 +4529,7 @@ pub(crate) fn replay_process_check(
     let mut fd_seen = false;
     let mut thr_seen = false;
     let mut conn_seen = false;
+    let mut net_seen = false;
     for ((pid, name), ticks) in rows {
         let mut group = ticks;
         group.sort_by_key(|s| s.at);
@@ -4531,6 +4543,7 @@ pub(crate) fn replay_process_check(
         let mut fds = EpisodeTrack::new(false);
         let mut thr = EpisodeTrack::new(false);
         let mut conns = EpisodeTrack::new(false);
+        let mut net = EpisodeTrack::new(false);
         let mut dev = EpisodeTrack::new(false);
         // the three leak detectors' trailing windows: the same ≤60-sample
         // spans the live sentinels keep per pid
@@ -4727,6 +4740,22 @@ pub(crate) fn replay_process_check(
                     }
                 }
             }
+            // the per-process TCP sibling judges recordings that carry
+            // rates (the --record-net sessions); the recorded bytes/s
+            // convert against the MB/s threshold, the live judge's rule
+            if let Some(limit) = cli.alert_net_per_proc {
+                if let Some(bps) = s.net_bps {
+                    net_seen = true;
+                    let mbps = bps / 1_048_576.0;
+                    if let Some(e) = net.feed(s.at, mbps > limit as f64, mbps, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: "process net".into(),
+                            identity: Some(identity.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
         }
         for (sentinel, track) in [
             ("process cpu", &mut cpu),
@@ -4739,6 +4768,7 @@ pub(crate) fn replay_process_check(
             ("process fds", &mut fds),
             ("process threads", &mut thr),
             ("process conns", &mut conns),
+            ("process net", &mut net),
         ] {
             if let Some(e) = track.close(dt) {
                 out.push(ReplayEpisode {
@@ -4779,11 +4809,13 @@ pub(crate) fn replay_process_check(
     if cli.alert_conn.is_some() && !conn_seen {
         not_judgeable.push("--alert-conn");
     }
-    // the columns a record file never carries: per-process TCP rates
-    // (the ss sweep is heavy), the baseline file, the edge watchers and
-    // the container scopes — armed means named, not silently swallowed
+    if cli.alert_net_per_proc.is_some() && !net_seen {
+        not_judgeable.push("--alert-net-per-proc");
+    }
+    // the columns a record file never carries: the baseline file, the
+    // edge watchers and the container scopes — armed means named, not
+    // silently swallowed
     for (armed, name) in [
-        (cli.alert_net_per_proc.is_some(), "--alert-net-per-proc"),
         (cli.alert_baseline.is_some(), "--alert-baseline"),
         (cli.alert_exe_changed, "--alert-exe-changed"),
         (cli.alert_new_remote, "--alert-new-remote"),
@@ -5342,6 +5374,7 @@ pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
                 let fd_col = col("fd_count");
                 let thr_col = col("threads");
                 let conn_col = col("conn_count");
+                let net_col = col("net_bps");
                 for line in lines {
                     let f: Vec<&str> = line.split(',').collect();
                     if f.len() <= t.max(pid) || f[pid] == "_system" {
@@ -5394,6 +5427,9 @@ pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
                             .and_then(|i| f.get(i))
                             .and_then(|v| v.trim().parse().ok()),
                         conn: conn_col
+                            .and_then(|i| f.get(i))
+                            .and_then(|v| v.trim().parse().ok()),
+                        net_bps: net_col
                             .and_then(|i| f.get(i))
                             .and_then(|v| v.trim().parse().ok()),
                     });
@@ -5475,6 +5511,7 @@ pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
                         .and_then(|x| x.as_u64())
                         .map(|t| t as u32),
                     conn: p.get("conn_count").and_then(|x| x.as_u64()),
+                    net_bps: p.get("net_bps").and_then(|x| x.as_f64()),
                 });
             }
         }
@@ -7581,12 +7618,13 @@ fn main() {
                 cli.alert_fd.is_some(),
                 cli.alert_threads.is_some(),
                 cli.alert_conn.is_some(),
+                cli.alert_net_per_proc.is_some(),
             ]
             .into_iter()
             .any(|a| a);
             if !any_machine_armed && !any_process_armed {
                 eprintln!(
-                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation judge the process rows; --alert-fd/--alert-threads/--alert-conn judge recordings that carry the fd/thread/conn columns — record with --record-fds/--record-conns); the other --alert-* sentinels have no column in a record file and can't replay"
+                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation judge the process rows; --alert-fd/--alert-threads/--alert-conn/--alert-net-per-proc judge recordings that carry the fd/thread/conn/net columns — record with --record-fds/--record-conns/--record-net); the other --alert-* sentinels have no column in a record file and can't replay"
                 );
                 std::process::exit(4);
             }
@@ -9831,6 +9869,11 @@ fn main() {
                             .map(|(h, _)| h)
                     }),
                 };
+                    if cli.record_net {
+                        if let Some(sweep) = platform::net_bytes_per_pid() {
+                            hist.update_net(&sweep);
+                        }
+                    }
                     let fds = if cli.record_fds { platform.fd_counts() } else { None };
                     let conns = if cli.record_conns {
                         platform
@@ -10794,6 +10837,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 fd: None,
                 threads: None,
                 conn: None,
+                net_bps: None,
             };
         // ticks 10s apart; hog bursts 90% for three ticks then vanishes;
         // idler sits at 2% for all four
@@ -10880,6 +10924,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 fd: None,
                 threads: None,
                 conn: None,
+                net_bps: None,
             };
         let samples = vec![
             // alice runs two processes: 90% + 10% at t0, both 200M
@@ -10931,10 +10976,10 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // io rides the user rollup too: alice's two processes both write,
         // the tick sum doubles; bob carries no readings → absent cells
         let io_samples = vec![
-            ProcSample { at: 0, pid: 1, name: "a".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(1_000_000.0), fd: None, threads: None, conn: None },
-            ProcSample { at: 0, pid: 2, name: "b".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(3_000_000.0), fd: None, threads: None, conn: None },
-            ProcSample { at: 0, pid: 3, name: "c".into(), cpu: None, rss_mb: None, user: Some("bob".into()), io_bps: None, fd: None, threads: None, conn: None },
-            ProcSample { at: 10, pid: 1, name: "a".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(2_000_000.0), fd: None, threads: None, conn: None },
+            ProcSample { at: 0, pid: 1, name: "a".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(1_000_000.0), fd: None, threads: None, conn: None, net_bps: None },
+            ProcSample { at: 0, pid: 2, name: "b".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(3_000_000.0), fd: None, threads: None, conn: None, net_bps: None },
+            ProcSample { at: 0, pid: 3, name: "c".into(), cpu: None, rss_mb: None, user: Some("bob".into()), io_bps: None, fd: None, threads: None, conn: None, net_bps: None },
+            ProcSample { at: 10, pid: 1, name: "a".into(), cpu: None, rss_mb: None, user: Some("alice".into()), io_bps: Some(2_000_000.0), fd: None, threads: None, conn: None, net_bps: None },
         ];
         let rows = aggregate_record_by_user(&io_samples, crate::cli::TopMetric::Io, 5);
         assert_eq!(rows[0].user, "alice");
@@ -10958,6 +11003,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             fd: None,
             threads: None,
             conn: None,
+            net_bps: None,
         };
         // base: oldjob busy, idler idling
         let base: Vec<ProcSample> = (0..6)
@@ -11586,6 +11632,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             fd: None,
             threads: None,
             conn: None,
+            net_bps: None,
         }
     }
 
@@ -11784,6 +11831,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 fd: Some(100 + i as u64 * 20),
                 threads: Some(20 + i as u32 * 2),
                 conn: None,
+                net_bps: None,
                 ..proc_fixture(1_766_000_000 + i * 10, 21, "hoarder", 2.0, 50.0, 0.0)
             })
             .collect();
@@ -11793,6 +11841,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             fd: Some(if i % 2 == 0 { 100 } else { 200 }),
             threads: Some(20),
             conn: None,
+            net_bps: None,
             ..proc_fixture(1_766_000_000 + i * 10, 22, "zigzag", 2.0, 50.0, 0.0)
         }));
         let c = cli(&["--agg", "x", "--check", "--alert-fd-leak", "64", "--alert-thr-leak", "16"]);
@@ -11842,11 +11891,13 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let mut samples: Vec<ProcSample> = (0..6)
             .map(|i| ProcSample {
                 conn: Some(80 + i as u64 * 10),
+                net_bps: None,
                 ..proc_fixture(1_766_000_000 + i * 10, 31, "stacker", 2.0, 50.0, 0.0)
             })
             .collect();
         samples.extend((0..6).map(|i| ProcSample {
             conn: Some(5),
+            net_bps: None,
             ..proc_fixture(1_766_000_000 + i * 10, 32, "quiet", 2.0, 50.0, 0.0)
         }));
         let c = cli(&["--agg", "x", "--check", "--alert-conn", "50"]);
@@ -11882,6 +11933,56 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let text = render::render_replay_check(&eps, &p, None);
         assert!(text.contains("⚠ process conns · stacker (pid 31)"), "{text}");
         assert!(text.contains("peak 130"), "{text}");
+    }
+
+    #[test]
+    fn replay_process_check_judges_the_net_rate_column() {
+        let cli = |args: &[&str]| cli::Cli::parse_from(["witr"].iter().chain(args.iter()).copied());
+        // an exfiltrator: 2 MB/s sent+recv for 6 ticks against a 1 MB/s
+        // threshold (fires — the recorded bytes/s convert to MB/s like
+        // the live judge); a quiet one at 0.1 MB/s throughout
+        let mut samples: Vec<ProcSample> = (0..6)
+            .map(|i| ProcSample {
+                net_bps: Some(2.0 * 1_048_576.0 + i as f64 * 262_144.0),
+                ..proc_fixture(1_766_000_000 + i * 10, 41, "uploader", 2.0, 50.0, 0.0)
+            })
+            .collect();
+        samples.extend((0..6).map(|i| ProcSample {
+            net_bps: Some(0.1 * 1_048_576.0),
+            ..proc_fixture(1_766_000_000 + i * 10, 42, "quiet", 2.0, 50.0, 0.0)
+        }));
+        let c = cli(&["--agg", "x", "--check", "--alert-net-per-proc", "1"]);
+        let (episodes, nj) = replay_process_check(&samples, &c);
+        assert_eq!(episodes.len(), 1, "{episodes:?}");
+        assert!(nj.is_empty(), "{nj:?}");
+        assert_eq!(episodes[0].sentinel, "process net");
+        assert_eq!(episodes[0].identity.as_deref(), Some("uploader (pid 41)"));
+        assert_eq!(episodes[0].ticks, 6);
+        assert_eq!(episodes[0].fire, Some(1_766_000_040));
+        assert_eq!(episodes[0].peak, 3.25, "the worst MB/s in the window");
+
+        // a recording without the column names it
+        let plain: Vec<ProcSample> = (0..6)
+            .map(|i| proc_fixture(1_766_000_000 + i * 10, 43, "old", 2.0, 50.0, 0.0))
+            .collect();
+        let (episodes, nj) = replay_process_check(&plain, &c);
+        assert!(episodes.is_empty());
+        assert_eq!(nj, ["--alert-net-per-proc"], "{nj:?}");
+
+        // the MB/s peak renders
+        let p = render::Painter::new(false);
+        let eps = [ReplayEpisode {
+            sentinel: "process net".into(),
+            start: 1_766_000_000,
+            fire: Some(1_766_000_040),
+            end: 1_766_000_050,
+            ticks: 6,
+            peak: 3.25,
+            identity: Some("uploader (pid 41)".into()),
+        }];
+        let text = render::render_replay_check(&eps, &p, None);
+        assert!(text.contains("⚠ process net · uploader (pid 41)"), "{text}");
+        assert!(text.contains("peak 3.2MB/s"), "{text}");
     }
 
     #[test]
@@ -11953,6 +12054,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
                 fd: Some(410 + i as u64 * 20),
                 threads: Some(2),
                 conn: None,
+                net_bps: None,
                 ..proc_fixture(1_766_000_000 + i * 10, 11, "hoarder", 2.0, 50.0, 0.0)
             })
             .collect();
@@ -11960,6 +12062,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             fd: Some(10),
             threads: if i < 3 { Some(60) } else { Some(2) },
             conn: None,
+            net_bps: None,
             ..proc_fixture(1_766_000_000 + i * 10, 12, "spawner", 2.0, 50.0, 0.0)
         }));
         let c = cli(&["--agg", "x", "--check", "--alert-fd", "400", "--alert-threads", "50"]);
@@ -12004,14 +12107,15 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
     fn record_parser_reads_fd_and_thread_columns_and_old_files() {
         // the new 19-column shape parses both new columns
         let csv = "\
-timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,fd_count,threads,conn_count
-1700000000,7,root,hoarder,2.0,50,0,0,,1.0,40.0,82,0,0,0,,,412,34,9
+timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,fd_count,threads,conn_count,net_bps
+1700000000,7,root,hoarder,2.0,50,0,0,,1.0,40.0,82,0,0,0,,,412,34,9,2097152
 ";
         let s = parse_record_processes(csv);
         assert_eq!(s.len(), 1, "{} rows", s.len());
         assert_eq!(s[0].fd, Some(412));
         assert_eq!(s[0].threads, Some(34));
         assert_eq!(s[0].conn, Some(9));
+        assert_eq!(s[0].net_bps, Some(2_097_152.0));
 
         // an old 17-column file (pre-fd/threads) still loads, both None
         let old = "\
@@ -12023,14 +12127,15 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert_eq!(s[0].fd, None);
         assert_eq!(s[0].threads, None);
         assert_eq!(s[0].conn, None);
+        assert_eq!(s[0].net_bps, None);
 
         // the JSONL envelope carries both keys
         let jsonl = "\
-{\"schema_version\":1,\"generated_at\":1700000000,\"process_count\":1,\"system\":null,\"processes\":[{\"pid\":9,\"name\":\"beacon\",\"cpu_pct\":12.5,\"fd_count\":88,\"threads\":7,\"conn_count\":3}]}
+{\"schema_version\":1,\"generated_at\":1700000000,\"process_count\":1,\"system\":null,\"processes\":[{\"pid\":9,\"name\":\"beacon\",\"cpu_pct\":12.5,\"fd_count\":88,\"threads\":7,\"conn_count\":3,\"net_bps\":1048576.5}]}
 ";
         let s = parse_record_processes(jsonl);
         assert_eq!(s.len(), 1, "{} rows", s.len());
-        assert_eq!((s[0].fd, s[0].threads, s[0].conn), (Some(88), Some(7), Some(3)));
+        assert_eq!((s[0].fd, s[0].threads, s[0].conn, s[0].net_bps), (Some(88), Some(7), Some(3), Some(1_048_576.5)));
     }
 
     #[test]
@@ -12085,6 +12190,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             fd: None,
             threads: None,
             conn: None,
+            net_bps: None,
         };
         // hammer: 10 MB/s for 3 ticks; drizzler: 1 MB/s for 6 ticks
         let samples = vec![
@@ -12165,6 +12271,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             fd: None,
             threads: None,
             conn: None,
+            net_bps: None,
         };
         let samples = vec![
             sample(100, 1, "idle", 1.0),
@@ -12655,15 +12762,15 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             lines[0],
             "timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,\
              sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,\
-             fd_count,threads,conn_count"
+             fd_count,threads,conn_count,net_bps"
         );
         assert_eq!(lines.len(), 3, "header + process row + _system row");
         let row = lines[1];
         // first sample: no cpu/io deltas yet → empty cells; rss 2048 KiB → 2
-        // (process rows carry 20 columns now — the eight sys_* cells stay
-        // empty, fd/threads/conn trail)
+        // (process rows carry 21 columns now — the eight sys_* cells stay
+        // empty, fd/threads/conn/net trail)
         let fields: Vec<&str> = row.split(',').collect();
-        assert_eq!(fields.len(), 20, "{row}");
+        assert_eq!(fields.len(), 21, "{row}");
         // the machine row carries the new waterline columns too
         let sys_row = lines[2];
         let sys_fields: Vec<&str> = sys_row.split(',').collect();
@@ -12687,7 +12794,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         // the machine's own row: load, mem pct (4096/16384 = 25) and the
         // visible count land in the sys_* columns; no net rate on tick one
         let sys: Vec<&str> = lines[2].split(',').collect();
-        assert_eq!(sys.len(), 20, "{}", lines[2]);
+        assert_eq!(sys.len(), 21, "{}", lines[2]);
         assert_eq!(sys[1], "_system");
         assert_eq!(sys[4], "", "machine cpu is a delta — empty on tick one");
         assert_eq!(sys[5], "4096", "used MB rides the rss column");
@@ -12700,9 +12807,9 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         );
         assert_eq!(sys[16], "", "no eta until the trend gate trusts: {}", lines[2]);
         assert_eq!(
-            (sys[17], sys[18], sys[19]),
-            ("", "", ""),
-            "no --record-fds/--record-conns → empty fd/conn cells; the fixture's threads ride None: {}",
+            (sys[17], sys[18], sys[19], sys[20]),
+            ("", "", "", ""),
+            "no --record-fds/--record-conns → empty fd/conn cells, no ss sweep yet → empty net cell: {}",
             lines[2]
         );
         std::fs::remove_file(&path).ok();

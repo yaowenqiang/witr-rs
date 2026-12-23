@@ -753,6 +753,15 @@ pub struct Cli {
     pub record_conns: bool,
 
     #[arg(
+        long = "record-net",
+        help = t(
+            "配合 --record：每拍跑一次 ss(8) 扫描，把每个进程的 发+收 速率（bytes/s）写进 net_bps 列（每拍一个子进程——不便宜，按需开启；Linux 且 PATH 上有 ss 时可用）。让哨兵回放能判 --alert-net-per-proc：`witr-rs --watch 5 --record day.csv --record-net` 采一晚，白天 `--agg day.csv --check --alert-net-per-proc 5` 复盘谁在偷偷外传",
+            "With --record: run one ss(8) sweep per tick, writing each process's sent+received rate (bytes/s) into the net_bps column (one subprocess per tick — not cheap, opt in; Linux with ss(8) on PATH). Lets the sentinel replay judge --alert-net-per-proc: record a night with `witr-rs --watch 5 --record day.csv --record-net`, replay it in the morning with `--agg day.csv --check --alert-net-per-proc 5` to see who was quietly exfiltrating"
+        )
+    )]
+    pub record_net: bool,
+
+    #[arg(
         long = "export-grafana",
         value_name = "FILE",
         help = t(

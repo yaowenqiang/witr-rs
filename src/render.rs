@@ -1301,7 +1301,7 @@ pub fn render_replay_check(
         // counts for the fd/thread siblings), the rest plain counts
         let value = if e.sentinel == "mem-eta" {
             format!("{:.1}h", e.peak)
-        } else if e.sentinel == "net" || e.sentinel == "process io" {
+        } else if e.sentinel == "net" || e.sentinel == "process io" || e.sentinel == "process net" {
             format!("{:.1}MB/s", e.peak)
         } else if e.sentinel == "mem-pct" || e.sentinel == "process cpu" {
             format!("{:.1}%", e.peak)
