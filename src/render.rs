@@ -2129,6 +2129,73 @@ pub fn render_digest_compare_csv(rows: &[crate::DigestDiffRow]) -> String {
     out
 }
 
+/// The `--events-digest --by-day` board: alerts bucketed per UTC day,
+/// quiet days between the first and the last filled with zeros — "which
+/// day this week was the noisy one", answered as a histogram instead of
+/// a tally that hides the shape of the week.
+pub fn render_events_by_day(
+    rows: &[crate::DayRow],
+    p: &Painter,
+    header: Option<(&str, usize)>,
+) -> String {
+    let mut out = String::new();
+    // the orientation line: source and alert-event count, family style
+    if let Some((source, ticks)) = header {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!("events by day · {source} · {ticks} alert event(s)"))
+        );
+    }
+    if rows.is_empty() {
+        return out
+            + "no alert events in this log — either a quiet watch or no watch at all\n";
+    }
+    let peak = rows.iter().map(|r| r.fires).max().unwrap_or(1).max(1);
+    let bar_w = 20;
+    let _ = writeln!(out, "{}", p.dim(&format!("{:<12}  {:>5}  {}", "DAY", "FIRES", "…")));
+    for r in rows {
+        // the bar scales to the loudest day; a zero-fire day renders as
+        // a bare "·" so the quiet days stay visible
+        let filled = (r.fires as f64 / peak as f64 * bar_w as f64).round() as usize;
+        let bar = if r.fires == 0 {
+            "·".to_string()
+        } else {
+            "█".repeat(filled.max(1))
+        };
+        let _ = writeln!(
+            out,
+            "{:<12}  {:>5}  {}",
+            p.bold(&r.day),
+            r.fires,
+            p.cyan(&bar),
+        );
+    }
+    out
+}
+
+/// `--events-digest --by-day --csv`.
+pub fn render_events_by_day_csv(rows: &[crate::DayRow]) -> String {
+    let mut out = String::from("day,fires,recovers\n");
+    for r in rows {
+        out.push_str(&format!("{},{},{}\n", r.day, r.fires, r.recovers));
+    }
+    out
+}
+
+/// `--events-digest --by-day --markdown`.
+pub fn render_events_by_day_markdown(rows: &[crate::DayRow]) -> String {
+    let mut out = String::from("| DAY | FIRES | RECOVERS |\n|---|---|---|\n");
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} |",
+            r.day, r.fires, r.recovers
+        );
+    }
+    out
+}
+
 /// `--events-digest --compare --markdown`.
 pub fn render_digest_compare_markdown(rows: &[crate::DigestDiffRow]) -> String {
     let fleet = rows.iter().any(|r| !r.host.is_empty());

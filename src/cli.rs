@@ -1230,6 +1230,15 @@ pub struct Cli {
     pub open_only: bool,
 
     #[arg(
+        long = "by-day",
+        help = t(
+            "搭配 --events-digest：换一块板——告警按 UTC 天分桶排成直方图（天与天之间的安静日补 0，不在日志里消失），一列按天条形——\"这周哪天最吵、哪天安静\"一屏答完；与 --since / --host / --count 叠加，与 --compare / --open-only 组合按名拒绝",
+            "Pairs with --events-digest: a different board — alerts bucketed per UTC day as a histogram (quiet days between events fill with zeros, they don't vanish from the log), one bar column per day — \"which day this week was the noisy one\" in one screen; stacks with --since / --host / --count, refused by name with --compare / --open-only"
+        )
+    )]
+    pub by_day: bool,
+
+    #[arg(
         long,
         value_name = "FILE",
         help = t(

@@ -320,7 +320,7 @@ impl Default for Users {
 }
 
 /// Days-since-epoch → (year, month, day). Howard Hinnant's civil_from_days.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64; // [0, 146096]
@@ -396,6 +396,14 @@ pub fn fmt_rate(bps: f64) -> String {
 }
 
 /// Human-friendly duration: "3d 2h", "2h 13m", "5m 12s", "42s".
+/// UTC calendar date "YYYY-MM-DD" for a day-start stamp — the by-day
+/// histogram's bucket label, deterministic across machines where the
+/// local-time [`fmt_time`] is not.
+pub fn fmt_day_utc(stamp: i64) -> String {
+    let (y, mo, d) = civil_from_days(stamp.div_euclid(86_400));
+    format!("{y:04}-{mo:02}-{d:02}")
+}
+
 pub fn fmt_age(seconds: i64) -> String {
     let s = seconds.max(0);
     if s >= 86_400 {

@@ -5355,6 +5355,84 @@ pub(crate) fn diff_digests(base: &[DigestRow], this: &[DigestRow]) -> Vec<Digest
     out
 }
 
+/// One day's alert tally in the `--events-digest --by-day` histogram:
+/// fires and recoveries bucketed per UTC day. Days the log spans but
+/// carries no alerts for fill with zeros — quiet days are part of the
+/// answer, not absence.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct DayRow {
+    /// "YYYY-MM-DD" (UTC — deterministic across machines).
+    pub(crate) day: String,
+    /// The day's 00:00 UTC, for consumers that want to sort or plot.
+    pub(crate) stamp: i64,
+    pub(crate) fires: usize,
+    pub(crate) recovers: usize,
+}
+
+/// Bucket the events log per UTC day, filling the quiet gaps between
+/// the first and last day the log spans. `since` (unix secs) cuts the
+/// window; `host` (a lowercase needle) slices fleet events.
+pub(crate) fn events_by_day(text: &str, since: i64, host: Option<&str>) -> Vec<DayRow> {
+    let mut days: std::collections::BTreeMap<i64, (usize, usize)> = Default::default();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or_default();
+        if kind != "alert" && kind != "recovered" {
+            continue;
+        }
+        let at = v.get("at_unix").and_then(|a| a.as_i64()).unwrap_or(0);
+        if since > 0 && at < since {
+            continue;
+        }
+        if let Some(needle) = host {
+            let h = v
+                .get("host")
+                .and_then(|h| h.as_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            if !h.contains(needle) {
+                continue;
+            }
+        }
+        let day = at.div_euclid(86_400) * 86_400;
+        let e = days.entry(day).or_default();
+        if kind == "alert" {
+            e.0 += 1;
+        } else {
+            e.1 += 1;
+        }
+    }
+    let out: Vec<DayRow> = days
+        .into_iter()
+        .map(|(stamp, (fires, recovers))| DayRow {
+            day: util::fmt_day_utc(stamp),
+            stamp,
+            fires,
+            recovers,
+        })
+        .collect();
+    // the quiet gaps: every UTC day between the first and the last
+    let mut filled: Vec<DayRow> = Vec::new();
+    for (i, row) in out.iter().enumerate() {
+        filled.push(row.clone());
+        if let Some(next) = out.get(i + 1) {
+            let mut stamp = row.stamp + 86_400;
+            while stamp < next.stamp {
+                filled.push(DayRow {
+                    day: util::fmt_day_utc(stamp),
+                    stamp,
+                    fires: 0,
+                    recovers: 0,
+                });
+                stamp += 86_400;
+            }
+        }
+    }
+    filled
+}
+
 pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
     let mut out = Vec::new();
     let mut lines = text.lines().peekable();
@@ -6960,6 +7038,10 @@ fn main() {
         eprintln!("--open-only filters an --events-digest board; add --events-digest FILE");
         std::process::exit(4);
     }
+    if cli.by_day && cli.events_digest.is_empty() {
+        eprintln!("--by-day reshapes an --events-digest board; add --events-digest FILE");
+        std::process::exit(4);
+    }
     if cli.compare.is_some() && cli.agg.is_none() && cli.events_digest.is_empty() {
         eprintln!(
             "--compare contrasts two recordings (--agg FILE) or two alert windows (--events-digest FILE); give the this-window file first"
@@ -7070,6 +7152,78 @@ fn main() {
             .as_deref()
             .and_then(|raw| util::parse_since_cutoff(raw, util::now_unix()))
             .unwrap_or(0);
+        // --by-day reshapes the digest into a per-day histogram —
+        // --compare is another reshape, and --open-only filters a
+        // column the day board doesn't carry: both refuse by name
+        if cli.by_day && cli.compare.is_some() {
+            eprintln!(
+                "--events-digest --by-day and --compare reshape the digest two different ways — pick one"
+            );
+            std::process::exit(4);
+        }
+        if cli.by_day && cli.open_only {
+            eprintln!(
+                "--open-only triages the digest board's Open column; the by-day board has no Open column — drop one"
+            );
+            std::process::exit(4);
+        }
+        // --events-digest --by-day: the per-day histogram — alerts
+        // bucketed per UTC day, quiet days between the first and last
+        // filled with zeros, chronological
+        if cli.by_day {
+            let host = cli
+                .host
+                .as_deref()
+                .map(|h| h.to_lowercase())
+                .filter(|h| !h.is_empty());
+            let mut days = events_by_day(&text, since, host.as_deref());
+            let total: usize = days.iter().map(|d| d.fires).sum();
+            if total == 0 && days.is_empty() {
+                let painter = render::Painter::new(!no_color && std::io::stdout().is_terminal());
+                if cli.json {
+                    let doc = serde_json::json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "generated_at": util::now_unix(),
+                        "source": cli.events_digest,
+                        "days": [],
+                    });
+                    write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+                } else if cli.csv {
+                    write_out(&render::render_events_by_day_csv(&[]));
+                } else if cli.markdown {
+                    write_out(&render::render_events_by_day_markdown(&[]));
+                } else {
+                    write_out(&render::render_events_by_day(&[], &painter, None));
+                }
+                std::process::exit(0);
+            }
+            let keep = cli.count.unwrap_or(usize::MAX).max(1);
+            if days.len() > keep {
+                days = days.split_off(days.len() - keep);
+            }
+            let painter = render::Painter::new(!no_color && std::io::stdout().is_terminal());
+            let source = cli.events_digest.join(" + ");
+            if cli.json {
+                let doc = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "generated_at": util::now_unix(),
+                    "source": cli.events_digest,
+                    "days": days,
+                });
+                write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+            } else if cli.csv {
+                write_out(&render::render_events_by_day_csv(&days));
+            } else if cli.markdown {
+                write_out(&render::render_events_by_day_markdown(&days));
+            } else {
+                write_out(&render::render_events_by_day(
+                    &days,
+                    &painter,
+                    Some((source.as_str(), total)),
+                ));
+            }
+            std::process::exit(0);
+        }
         // --events-digest --compare FILE: two windows of alert activity
         // face to face — the --compare files are the base window, the
         // --events-digest files are the window being judged. The base
@@ -11170,6 +11324,61 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             render::render_events_digest(&[], &p, None).contains("no alert events"),
             "empty log renders the note"
         );
+    }
+
+    #[test]
+    fn events_by_day_buckets_and_fills_the_quiet_gaps() {
+        // day A (2025-12-18 UTC) fires twice, day B (the 20th) fires
+        // once; the 19th sits between them and must fill with zeros —
+        // quiet days are part of the answer
+        let lines = [
+            r#"{"kind":"alert","at_unix":1766035200,"name":"system","detail":"load 5 above 4"}"#,
+            r#"{"kind":"recovered","at_unix":1766035500,"name":"system","detail":"load back under 4"}"#,
+            r#"{"kind":"alert","at_unix":1766038800,"name":"system","detail":"load 6 above 4"}"#,
+            r#"{"kind":"alert","at_unix":1766208000,"name":"system","detail":"ram 95% above 90"}"#,
+            r#"{"kind":"alert","at_unix":1766000000,"name":"system","detail":"ignored — before --since"}"#,
+        ]
+        .join("\n");
+        let text = lines + "\n";
+        let days = events_by_day(&text, 1766035200, None);
+        assert_eq!(days.len(), 3, "{days:?}");
+        assert_eq!(days[0].day, "2025-12-18");
+        assert_eq!(days[0].fires, 2);
+        assert_eq!(days[0].recovers, 1);
+        assert_eq!(days[1].day, "2025-12-19");
+        assert_eq!(days[1].fires, 0, "the quiet day fills with zeros");
+        assert_eq!(days[2].day, "2025-12-20");
+        assert_eq!(days[2].fires, 1);
+
+        // --host slices fleet events before bucketing
+        let fleet = format!(
+            "{}\n{}",
+            r#"{"kind":"alert","at_unix":1766035200,"name":"system","detail":"load 5 above 4","host":"http://edge-1:9100"}"#,
+            r#"{"kind":"alert","at_unix":1766035200,"name":"system","detail":"load 5 above 4","host":"http://edge-2:9100"}"#,
+        );
+        let days = events_by_day(&fleet, 0, Some("edge-1"));
+        assert_eq!(days.len(), 1, "{days:?}");
+        assert_eq!(days[0].fires, 1);
+
+        // the board renders a bar scaled to the loudest day, and the
+        // quiet day keeps a bare dot
+        let p = render::Painter::new(false);
+        let days = events_by_day(&text, 1766035200, None);
+        let text_out = render::render_events_by_day(&days, &p, Some(("logs/*.jsonl", 4)));
+        assert!(text_out.starts_with("events by day · logs/*.jsonl · 4 alert event(s)"), "{text_out}");
+        assert!(text_out.contains("2025-12-19"), "{text_out}");
+        assert!(text_out.contains("·"), "the zero day stays visible: {text_out}");
+        assert!(text_out.contains("█"), "{text_out}");
+        assert!(
+            render::render_events_by_day(&[], &p, None).contains("no alert events"),
+            "empty renders the note"
+        );
+        let csv = render::render_events_by_day_csv(&days);
+        assert!(csv.starts_with("day,fires,recovers\n"), "{csv}");
+        assert!(csv.contains("2025-12-19,0,0"), "{csv}");
+        let md = render::render_events_by_day_markdown(&days);
+        assert!(md.starts_with("| DAY | FIRES | RECOVERS |"), "{md}");
+        assert!(md.contains("| 2025-12-19 | 0 | 0 |"), "{md}");
     }
 
     #[test]
