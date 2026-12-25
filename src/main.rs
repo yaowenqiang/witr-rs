@@ -414,6 +414,45 @@ fn service_flag_args(cli: &Cli, pre: &Cli) -> Vec<String> {
         a.push("--alert-port".into());
         a.push(p.clone());
     }
+    opt(&mut a, "alert-baseline", cli.alert_baseline.clone(), pre.alert_baseline.is_some());
+    opt(&mut a, "alert-zombies", cli.alert_zombies.map(|v| v.to_string()), pre.alert_zombies.is_some());
+    opt(&mut a, "alert-dstate", cli.alert_dstate.map(|v| v.to_string()), pre.alert_dstate.is_some());
+    opt(&mut a, "alert-failed-units", cli.alert_failed_units.map(|v| v.to_string()), pre.alert_failed_units.is_some());
+    opt(&mut a, "alert-mem-eta", cli.alert_mem_eta.map(|v| v.to_string()), pre.alert_mem_eta.is_some());
+    opt(&mut a, "alert-threads", cli.alert_threads.map(|v| v.to_string()), pre.alert_threads.is_some());
+    opt(&mut a, "alert-leak", cli.alert_leak.map(|v| v.to_string()), pre.alert_leak.is_some());
+    opt(&mut a, "alert-fd-leak", cli.alert_fd_leak.map(|v| v.to_string()), pre.alert_fd_leak.is_some());
+    opt(&mut a, "alert-thr-leak", cli.alert_thr_leak.map(|v| v.to_string()), pre.alert_thr_leak.is_some());
+    opt(&mut a, "alert-oom", cli.alert_oom.map(|v| v.to_string()), pre.alert_oom.is_some());
+    opt(&mut a, "alert-timers-stale", cli.alert_timers_stale.map(|v| v.to_string()), pre.alert_timers_stale.is_some());
+    opt(&mut a, "alert-service-cpu", cli.alert_service_cpu.map(|v| v.to_string()), pre.alert_service_cpu.is_some());
+    opt(&mut a, "alert-service-mem", cli.alert_service_mem.map(|v| v.to_string()), pre.alert_service_mem.is_some());
+    opt(&mut a, "alert-service-io", cli.alert_service_io.map(|v| v.to_string()), pre.alert_service_io.is_some());
+    opt(&mut a, "alert-service-conns", cli.alert_service_conns.map(|v| v.to_string()), pre.alert_service_conns.is_some());
+    opt(&mut a, "alert-disk-eta", cli.alert_disk_eta.map(|v| v.to_string()), pre.alert_disk_eta.is_some());
+    opt(&mut a, "alert-disk-busy", cli.alert_disk_busy.map(|v| v.to_string()), pre.alert_disk_busy.is_some());
+    opt(&mut a, "alert-inodes", cli.alert_inodes.map(|v| v.to_string()), pre.alert_inodes.is_some());
+    opt(&mut a, "alert-deleted-gb", cli.alert_deleted_gb.map(|v| v.to_string()), pre.alert_deleted_gb.is_some());
+    opt(&mut a, "alert-temp", cli.alert_temp.map(|v| v.to_string()), pre.alert_temp.is_some());
+    opt(&mut a, "alert-gpu-mem-pct", cli.alert_gpu_mem_pct.map(|v| v.to_string()), pre.alert_gpu_mem_pct.is_some());
+    opt(&mut a, "alert-container-cpu", cli.alert_container_cpu.map(|v| v.to_string()), pre.alert_container_cpu.is_some());
+    opt(&mut a, "alert-container-mem-pct", cli.alert_container_mem_pct.map(|v| v.to_string()), pre.alert_container_mem_pct.is_some());
+    // the boolean sentinels and the opt-in recording flags: baked only
+    // when explicitly on the command line (config-derived settings ride
+    // the baked --config path instead)
+    for (explicit, name) in [
+        (pre.alert_exe_changed, "alert-exe-changed"),
+        (pre.alert_new_remote, "alert-new-remote"),
+        (pre.alert_container, "alert-container"),
+        (pre.alert_listen_change, "alert-listen-change"),
+        (pre.record_fds, "record-fds"),
+        (pre.record_conns, "record-conns"),
+        (pre.record_net, "record-net"),
+    ] {
+        if explicit {
+            a.push(format!("--{name}"));
+        }
+    }
     opt(&mut a, "events-log", cli.events_log.clone(), pre.events_log.is_some());
     opt(&mut a, "record", cli.record.clone(), pre.record.is_some());
     opt(
@@ -12750,6 +12789,82 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let i = args.iter().position(|a| a == "--alert-load").unwrap();
         assert_eq!(args[i + 1], "4", "{args:?}");
         assert!(!args.contains(&"--config".to_string()));
+    }
+
+    #[test]
+    fn service_flag_args_covers_every_alert_and_record_flag() {
+        // the installer promises "the full flag set bakes" — this is the
+        // guard that keeps the promise true: every alert/record field on
+        // the Cli struct must appear somewhere in service_flag_args, or
+        // a `--install-service` run silently drops the knob
+        let cli_src = include_str!("cli.rs");
+        let main_src = include_str!("main.rs");
+        let seg = main_src
+            .split("fn service_flag_args")
+            .nth(1)
+            .expect("service_flag_args exists");
+        let seg = seg.split("/// Escape for XML").next().unwrap();
+        let mut missing: Vec<&str> = Vec::new();
+        for line in cli_src.lines() {
+            let t = line.trim_start();
+            if t.starts_with("pub alert_") || t.starts_with("pub record_") || t.starts_with("pub events_log") {
+                let field = t
+                    .strip_prefix("pub ")
+                    .and_then(|r| r.split(':').next())
+                    .unwrap();
+                if !seg.contains(field) {
+                    missing.push(field);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "service_flag_args misses: {missing:?}");
+    }
+
+    #[test]
+    fn service_flag_args_bakes_the_newer_generation_flags() {
+        // a command armed with post-v0.x sentinels and the opt-in
+        // recording flags: everything bakes, bools without values
+        let cli = Cli::parse_from([
+            "witr-rs",
+            "--watch",
+            "5",
+            "--alert-leak",
+            "20",
+            "--alert-zombies",
+            "5",
+            "--alert-service-cpu",
+            "80",
+            "--alert-mem-eta",
+            "4.0",
+            "--alert-exe-changed",
+            "--record",
+            "/tmp/day.csv",
+            "--record-fds",
+            "--record-net",
+        ]);
+        let args = service_flag_args(&cli, &cli);
+        for expected in [
+            "--alert-leak",
+            "20",
+            "--alert-zombies",
+            "5",
+            "--alert-service-cpu",
+            "80",
+            "--alert-mem-eta",
+            "4",
+            "--alert-exe-changed",
+            "--record",
+            "/tmp/day.csv",
+            "--record-fds",
+            "--record-net",
+        ] {
+            assert!(args.contains(&expected.to_string()), "{expected} missing from {args:?}");
+        }
+        // and the serialized set re-parses cleanly
+        let reparsed = Cli::parse_from(std::iter::once("witr-rs").chain(args.iter().map(|s| s.as_str())));
+        assert_eq!(reparsed.alert_leak, Some(20.0));
+        assert!(reparsed.record_fds);
+        assert!(reparsed.record_net);
     }
 
     #[test]
