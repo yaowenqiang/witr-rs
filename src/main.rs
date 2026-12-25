@@ -5472,6 +5472,66 @@ pub(crate) fn events_by_day(text: &str, since: i64, host: Option<&str>) -> Vec<D
     filled
 }
 
+/// One hour-of-day's alert tally in the `--events-digest --by-hour`
+/// histogram: fires and recoveries summed across the whole window per
+/// UTC hour — the cron/backup-window correlation ("do the alerts
+/// cluster at 3am").
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct HourRow {
+    /// "HH:00" (UTC — deterministic across machines).
+    pub(crate) hour: String,
+    /// The hour-of-day 0-23, for consumers that want to sort or plot.
+    pub(crate) index: usize,
+    pub(crate) fires: usize,
+    pub(crate) recovers: usize,
+}
+
+/// Bucket the events log per hour-of-day (00-23 UTC), all 24 rows
+/// present — a quiet hour is part of the circle, not absence. `since`
+/// (unix secs) cuts the window; `host` (a lowercase needle) slices
+/// fleet events.
+pub(crate) fn events_by_hour(text: &str, since: i64, host: Option<&str>) -> Vec<HourRow> {
+    let mut acc = vec![(0usize, 0usize); 24];
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or_default();
+        if kind != "alert" && kind != "recovered" {
+            continue;
+        }
+        let at = v.get("at_unix").and_then(|a| a.as_i64()).unwrap_or(0);
+        if since > 0 && at < since {
+            continue;
+        }
+        if let Some(needle) = host {
+            let h = v
+                .get("host")
+                .and_then(|h| h.as_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            if !h.contains(needle) {
+                continue;
+            }
+        }
+        let h = (at.rem_euclid(86_400) / 3600) as usize;
+        if kind == "alert" {
+            acc[h].0 += 1;
+        } else {
+            acc[h].1 += 1;
+        }
+    }
+    acc.into_iter()
+        .enumerate()
+        .map(|(i, (fires, recovers))| HourRow {
+            hour: format!("{:02}:00", i),
+            index: i,
+            fires,
+            recovers,
+        })
+        .collect()
+}
+
 pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
     let mut out = Vec::new();
     let mut lines = text.lines().peekable();
@@ -7061,7 +7121,7 @@ fn main() {
         eprintln!("--csv/--markdown are standalone listing formats; drop --json/--tree/--short/--env/--warnings");
         std::process::exit(4);
     }
-    if cli.count.is_some() && cli.top.is_none() {
+    if cli.count.is_some() && cli.top.is_none() && cli.events_digest.is_empty() {
         eprintln!("--count sizes the --top listing; add --top METRIC");
         std::process::exit(4);
     }
@@ -7205,6 +7265,71 @@ fn main() {
                 "--open-only triages the digest board's Open column; the by-day board has no Open column — drop one"
             );
             std::process::exit(4);
+        }
+        // --by-hour is another reshape of the same tally: it conflicts
+        // with the other reshapes and with --count (24 fixed rows have
+        // nothing to cap) — all refused by name
+        if cli.by_hour {
+            if cli.by_day {
+                eprintln!(
+                    "--events-digest --by-day and --by-hour reshape the digest two different ways — pick one"
+                );
+                std::process::exit(4);
+            }
+            if cli.compare.is_some() {
+                eprintln!(
+                    "--events-digest --by-hour and --compare reshape the digest two different ways — pick one"
+                );
+                std::process::exit(4);
+            }
+            if cli.open_only {
+                eprintln!(
+                    "--open-only triages the digest board's Open column; the by-hour board has no Open column — drop one"
+                );
+                std::process::exit(4);
+            }
+            if cli.count.is_some() {
+                eprintln!(
+                    "--count caps rows; the by-hour board always shows all 24 hours — drop one"
+                );
+                std::process::exit(4);
+            }
+        }
+        // --events-digest --by-hour: the hour-of-day histogram —
+        // alerts summed per UTC hour across the whole window, all 24
+        // rows present
+        if cli.by_hour {
+            let host = cli
+                .host
+                .as_deref()
+                .map(|h| h.to_lowercase())
+                .filter(|h| !h.is_empty());
+            let hours = events_by_hour(&text, since, host.as_deref());
+            let total: usize = hours.iter().map(|d| d.fires).sum();
+            let painter = render::Painter::new(!no_color && std::io::stdout().is_terminal());
+            let source = cli.events_digest.join(" + ");
+            if cli.json {
+                let doc = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "generated_at": util::now_unix(),
+                    "source": cli.events_digest,
+                    "hours": hours,
+                });
+                write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+            } else if cli.csv {
+                write_out(&render::render_events_by_hour_csv(&hours));
+            } else if cli.markdown {
+                write_out(&render::render_events_by_hour_markdown(&hours));
+            } else if total == 0 {
+                write_out(&render::render_events_by_hour(&[], &painter, None));
+            } else {
+                write_out(&render::render_events_by_hour(
+                    &hours,
+                    &painter,
+                    Some((source.as_str(), total)),
+                ));
+            }
+            std::process::exit(0);
         }
         // --events-digest --by-day: the per-day histogram — alerts
         // bucketed per UTC day, quiet days between the first and last
@@ -11363,6 +11488,48 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             render::render_events_digest(&[], &p, None).contains("no alert events"),
             "empty log renders the note"
         );
+    }
+
+    #[test]
+    fn events_by_hour_sums_across_the_window_and_keeps_quiet_hours() {
+        // 03:00 UTC across two different days sums into one bucket; the
+        // other 23 hours stay present with zeros
+        let lines = [
+            r#"{"kind":"alert","at_unix":1766035200,"name":"system","detail":"load 5 above 4"}"#,
+            r#"{"kind":"recovered","at_unix":1766035500,"name":"system","detail":"back under"}"#,
+            r#"{"kind":"alert","at_unix":1766038800,"name":"system","detail":"load 6 above 4"}"#,
+            r#"{"kind":"alert","at_unix":1766121600,"name":"system","detail":"ram 95% above 90"}"#,
+        ]
+        .join("\n");
+        let text = lines + "\n";
+        let hours = events_by_hour(&text, 0, None);
+        assert_eq!(hours.len(), 24, "every hour keeps its row");
+        // 1766035200 = 2025-12-18 05:20 UTC; 1766121600 = the 19th 05:20
+        assert_eq!(hours[5].hour, "05:00");
+        assert_eq!(hours[5].fires, 2);
+        assert_eq!(hours[5].recovers, 1);
+        assert_eq!(hours[6].fires, 1, "06:20 lands in the next bucket");
+        assert_eq!(hours[3].fires, 0, "the quiet hours stay in the circle");
+        let total: usize = hours.iter().map(|h| h.fires).sum();
+        assert_eq!(total, 3);
+
+        // the board renders 24 rows, bars scaled to the peak hour
+        let p = render::Painter::new(false);
+        let text_out = render::render_events_by_hour(&hours, &p, Some(("logs/*.jsonl", 4)));
+        assert!(text_out.starts_with("events by hour · logs/*.jsonl · 4 alert event(s)"), "{text_out}");
+        assert!(text_out.contains("█"), "{text_out}");
+        assert!(text_out.contains("00:00"), "{text_out}");
+        assert!(text_out.contains("23:00"), "{text_out}");
+        assert!(
+            render::render_events_by_hour(&[], &p, None).contains("no alert events"),
+            "empty renders the note"
+        );
+        let csv = render::render_events_by_hour_csv(&hours);
+        assert!(csv.starts_with("hour,fires,recovers\n"), "{csv}");
+        assert!(csv.contains("05:00,2,1") && csv.contains("06:00,1,0"), "{csv}");
+        let md = render::render_events_by_hour_markdown(&hours);
+        assert!(md.starts_with("| HOUR | FIRES | RECOVERS |"), "{md}");
+        assert!(md.contains("| 06:00 | 1 | 0 |"), "{md}");
     }
 
     #[test]

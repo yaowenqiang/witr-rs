@@ -1239,6 +1239,15 @@ pub struct Cli {
     pub by_day: bool,
 
     #[arg(
+        long = "by-hour",
+        help = t(
+            "搭配 --events-digest：换一块板——告警按 UTC 小时（0-23）跨窗聚合排成直方图，24 行全展示（安静小时也占一行）——\"告警是不是总集中在凌晨三点\"（cron/备份窗口的相关性）一屏答完；与 --since / --host 叠加；与 --by-day / --compare / --open-only / --count 组合按名拒绝",
+            "Pairs with --events-digest: a different board — alerts aggregated per UTC hour-of-day (0-23) across the window, all 24 rows shown (quiet hours keep their row) — \"do the alerts cluster at 3am\" (the cron/backup-window correlation) in one screen; stacks with --since / --host; refused by name with --by-day / --compare / --open-only / --count"
+        )
+    )]
+    pub by_hour: bool,
+
+    #[arg(
         long,
         value_name = "FILE",
         help = t(

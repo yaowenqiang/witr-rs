@@ -2196,6 +2196,70 @@ pub fn render_events_by_day_markdown(rows: &[crate::DayRow]) -> String {
     out
 }
 
+/// The `--events-digest --by-hour` board: alerts aggregated per
+/// hour-of-day across the window, all 24 rows present — "do the alerts
+/// cluster at 3am", the cron/backup-window correlation, answered as a
+/// histogram instead of a tally that hides the shape of the day.
+pub fn render_events_by_hour(
+    rows: &[crate::HourRow],
+    p: &Painter,
+    header: Option<(&str, usize)>,
+) -> String {
+    let mut out = String::new();
+    if let Some((source, ticks)) = header {
+        let _ = writeln!(
+            out,
+            "{}",
+            p.dim(&format!("events by hour · {source} · {ticks} alert event(s)"))
+        );
+    }
+    if rows.is_empty() {
+        return out
+            + "no alert events in this log — either a quiet watch or no watch at all\n";
+    }
+    let peak = rows.iter().map(|r| r.fires).max().unwrap_or(1).max(1);
+    let bar_w = 20;
+    let _ = writeln!(out, "{}", p.dim(&format!("{:<7}  {:>5}  {}", "HOUR", "FIRES", "…")));
+    for r in rows {
+        let filled = (r.fires as f64 / peak as f64 * bar_w as f64).round() as usize;
+        let bar = if r.fires == 0 {
+            "·".to_string()
+        } else {
+            "█".repeat(filled.max(1))
+        };
+        let _ = writeln!(
+            out,
+            "{:<7}  {:>5}  {}",
+            p.bold(&r.hour),
+            r.fires,
+            p.cyan(&bar),
+        );
+    }
+    out
+}
+
+/// `--events-digest --by-hour --csv`.
+pub fn render_events_by_hour_csv(rows: &[crate::HourRow]) -> String {
+    let mut out = String::from("hour,fires,recovers\n");
+    for r in rows {
+        out.push_str(&format!("{},{},{}\n", r.hour, r.fires, r.recovers));
+    }
+    out
+}
+
+/// `--events-digest --by-hour --markdown`.
+pub fn render_events_by_hour_markdown(rows: &[crate::HourRow]) -> String {
+    let mut out = String::from("| HOUR | FIRES | RECOVERS |\n|---|---|---|\n");
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} |",
+            r.hour, r.fires, r.recovers
+        );
+    }
+    out
+}
+
 /// `--events-digest --compare --markdown`.
 pub fn render_digest_compare_markdown(rows: &[crate::DigestDiffRow]) -> String {
     let fleet = rows.iter().any(|r| !r.host.is_empty());
