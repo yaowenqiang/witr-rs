@@ -922,7 +922,7 @@ fn scrape(platform: &dyn Platform, fds: Option<&HashMap<Pid, u64>>, trends: &mut
             .iter()
             .filter_map(|m| {
                 let (used, total) = (m.inodes_used?, m.inodes_total?);
-                (total > 0).then(|| (m, used as f64 * 100.0 / total as f64))
+                (total > 0).then_some((m, used as f64 * 100.0 / total as f64))
             })
             .collect();
         if !inode_rows.is_empty() {
