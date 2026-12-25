@@ -93,6 +93,9 @@ pub struct Config {
     pub alert_deviation: Option<f64>,
     /// --record-max-mb: rotate --record / --events-log files past this size
     pub record_max_mb: Option<u64>,
+    pub record_fds: Option<bool>,
+    pub record_conns: Option<bool>,
+    pub record_net: Option<bool>,
     pub alert_repeat: Option<u64>,
     pub alert_exec: Option<String>,
     pub alert_webhook: Option<String>,
@@ -363,6 +366,9 @@ pub fn template() -> String {
     key(&mut out, "alert_exec", "触发时执行的命令", "command run on fire");
     key(&mut out, "alert_webhook", "触发时 POST 的 URL", "URL POSTed on fire");
     key(&mut out, "record_max_mb", "录制文件轮转上限 MB", "record rotation cap MB");
+    key(&mut out, "record_fds", "录制逐进程 fd 计数（回放判 --alert-fd）", "record per-process fd counts (replay judges --alert-fd)");
+    key(&mut out, "record_conns", "录制逐进程连接数（回放判 --alert-conn）", "record per-process connection counts (replay judges --alert-conn)");
+    key(&mut out, "record_net", "录制逐进程 TCP 速率（回放判 --alert-net-per-proc）", "record per-process TCP rates (replay judges --alert-net-per-proc)");
     out
 }
 
@@ -558,6 +564,11 @@ pub fn load() -> Config {
                         "line {n}: {key} {quoted:?} is not true/false, skipped"
                     )),
                 },
+                k if k.starts_with("record_") => {
+                    if let Err(e) = set_record(k, quoted, &mut cfg) {
+                        warnings.push(format!("line {n}: {e}, skipped"));
+                    }
+                }
                 k if k.starts_with("alert_") => {
                     if let Err(e) = set_alert(k, quoted, &mut cfg) {
                         warnings.push(format!("line {n}: {e}, skipped"));
@@ -578,6 +589,22 @@ fn strip_comment(value: &str) -> &str {
     } else {
         value
     }
+}
+
+/// Store one `record_*` config value (the opt-in recording toggles —
+/// `record_max_mb` has its own arm). Same true/false discipline as the
+/// boolean sentinels.
+fn set_record(key: &str, value: &str, cfg: &mut Config) -> Result<(), String> {
+    let slot = match key {
+        "record_fds" => &mut cfg.record_fds,
+        "record_conns" => &mut cfg.record_conns,
+        "record_net" => &mut cfg.record_net,
+        _ => return Err(format!("{key} is not a recording key this build knows")),
+    };
+    *slot = Some(value.parse::<bool>().map_err(|_| {
+        format!("{key} {value:?} is not true/false")
+    })?);
+    Ok(())
 }
 
 /// Store one `alert_*` config value into its Config slot — same names and

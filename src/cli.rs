@@ -268,6 +268,9 @@ impl Cli {
         self.alert_service_conns = self.alert_service_conns.or(cfg.alert_service_conns);
         self.alert_deviation = self.alert_deviation.or(cfg.alert_deviation);
         self.record_max_mb = self.record_max_mb.or(cfg.record_max_mb);
+        self.record_fds = self.record_fds || cfg.record_fds.unwrap_or(false);
+        self.record_conns = self.record_conns || cfg.record_conns.unwrap_or(false);
+        self.record_net = self.record_net || cfg.record_net.unwrap_or(false);
         self.alert_repeat = self.alert_repeat.or(cfg.alert_repeat);
         if self.alert_exec.is_none() {
             self.alert_exec = cfg.alert_exec.clone();
@@ -1749,7 +1752,7 @@ mod cli_tests {
         ENGLISH.store(false, Ordering::Relaxed);
     }
 
-    #[test]
+        #[test]
     fn apply_config_fills_defaults_flags_win() {
         let (cfg, _) = crate::config::Config::parse(
             "alert_cpu = 80\nalert_webhook = \"http://cfg/hook\"\nalert_exec = cfg-cmd\nalert_silence = [\"backup=30m\"]\nalert_threads = 400\nalert_container = true\n",
@@ -1763,6 +1766,21 @@ mod cli_tests {
         assert_eq!(cli.alert_silence, vec!["backup=30m"]);
         assert_eq!(cli.alert_threads, Some(400));
         assert!(cli.alert_container, "file bool folds in");
+        // the opt-in recording flags fold from the file too — a
+        // config-driven service can record fds/conns/net without the
+        // flags on the unit's command line
+        let (rcfg, _) = crate::config::Config::parse(
+            "record_fds = true\nrecord_conns = true\nrecord_net = true\n",
+        );
+        let mut rcli = Cli::parse_from(["witr-rs"]);
+        rcli.apply_config(&rcfg);
+        assert!(rcli.record_fds && rcli.record_conns && rcli.record_net, "{rcli:?}");
+        // an explicit CLI flag still wins where it can (bools OR in, but
+        // the file can't unset a typed flag — nothing silently ignored)
+        let (off, _) = crate::config::Config::parse("record_fds = false\n");
+        let mut fcli = Cli::parse_from(["witr-rs", "--record-fds"]);
+        fcli.apply_config(&off);
+        assert!(fcli.record_fds, "the typed flag survives a false in the file");
         // explicit flags beat the file on every knob, silence included
         let mut cli = Cli::parse_from(["witr-rs", "--alert-silence", "db=1h", "--alert-new-proc", "miner"]);
         cli.apply_config(&cfg);
