@@ -75,6 +75,24 @@ job. Two failure shapes have occurred:
    repeat the delete/re-push cycle a few times. The other four builds
    always succeed, so the tag content itself is never in question.
 
+   **Sustained saturation** (observed Dec 2025, three days): consecutive
+   retries failed for hours — always exactly one darwin job cancelled,
+   sometimes the other succeeding, the next cycle reversed. What worked:
+   an hourly delete/re-push of the *oldest unfinished tag only* (one
+   release in flight at a time — two tags racing split the same runner
+   budget), ~10-20 minute waits between attempts, and accepting that a
+   backlog drains one release per hour at best. Each failed cycle's
+   diagnosis is the same: jobs endpoint, look for `cancelled` darwin +
+   `skipped` publish. If a cycle shows a *failed* step instead of
+   `cancelled`, it's a different bug — read before re-pushing.
+3. **Toolchain creep** (CI clippy fails, local passes): CI's
+   `dtolnay/rust-toolchain@stable` moves ahead of a stale local
+   toolchain, so new lints fire remotely that never ran locally. The
+   failure names the lint (`unnecessary_lazy_evaluations` arrived in
+   clippy 1.101). Fix: `rustup update stable`, re-run local clippy,
+   fix what the new lint flags. Never "fix blind" by pattern-matching
+   the lint name alone — reproduce locally first.
+
 After any rerun, verify from the releases API (not the runs list):
 
 ```bash

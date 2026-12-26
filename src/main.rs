@@ -453,6 +453,10 @@ fn service_flag_args(cli: &Cli, pre: &Cli) -> Vec<String> {
             a.push(format!("--{name}"));
         }
     }
+    // the target hooks: a wait-for-deploy service keeps its --on-start
+    // bell across reinstalls (targets bake, so their hooks must too)
+    opt(&mut a, "on-start", cli.on_start.clone(), pre.on_start.is_some());
+    opt(&mut a, "on-exit", cli.on_exit.clone(), pre.on_exit.is_some());
     opt(&mut a, "events-log", cli.events_log.clone(), pre.events_log.is_some());
     opt(&mut a, "record", cli.record.clone(), pre.record.is_some());
     opt(
@@ -13482,7 +13486,12 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let mut missing: Vec<&str> = Vec::new();
         for line in cli_src.lines() {
             let t = line.trim_start();
-            if t.starts_with("pub alert_") || t.starts_with("pub record_") || t.starts_with("pub events_log") {
+            if t.starts_with("pub alert_")
+                || t.starts_with("pub record_")
+                || t.starts_with("pub events_log")
+                || t.starts_with("pub on_start")
+                || t.starts_with("pub on_exit")
+            {
                 let field = t
                     .strip_prefix("pub ")
                     .and_then(|r| r.split(':').next())
@@ -13516,6 +13525,10 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             "/tmp/day.csv",
             "--record-fds",
             "--record-net",
+            "--on-start",
+            "say up",
+            "--on-exit",
+            "say down",
         ]);
         let args = service_flag_args(&cli, &cli);
         for expected in [
@@ -13532,6 +13545,10 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             "/tmp/day.csv",
             "--record-fds",
             "--record-net",
+            "--on-start",
+            "say up",
+            "--on-exit",
+            "say down",
         ] {
             assert!(args.contains(&expected.to_string()), "{expected} missing from {args:?}");
         }
