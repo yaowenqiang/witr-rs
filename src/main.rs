@@ -5725,6 +5725,16 @@ pub(crate) struct RecordAgg {
     /// Total bytes moved, integrated over the window (rates × the tick
     /// spacing) — "this identity pushed 4 GB through the disk".
     pub(crate) io_total_bytes: Option<f64>,
+    /// Peak open-descriptor count (the --record-fds recordings).
+    pub(crate) fd_peak: Option<u64>,
+    /// Peak kernel thread count.
+    pub(crate) threads_peak: Option<u32>,
+    /// Peak established-connection count (the --record-conns sessions).
+    pub(crate) conn_peak: Option<u64>,
+    /// Peak per-process TCP rate (sent+received bytes/s).
+    pub(crate) net_peak_bps: Option<f64>,
+    /// Total bytes over the NIC, integrated like the disk total.
+    pub(crate) net_total_bytes: Option<f64>,
 }
 
 /// Fold a recording's per-tick process rows into window aggregates,
@@ -5742,6 +5752,12 @@ pub(crate) fn aggregate_record(
         io_peak: f64,
         io_total: f64,
         io_seen: bool,
+        fd_peak: Option<u64>,
+        threads_peak: Option<u32>,
+        conn_peak: Option<u64>,
+        net_peak: f64,
+        net_total: f64,
+        net_seen: bool,
     }
     let mut groups: std::collections::BTreeMap<(Pid, String), Acc> =
         std::collections::BTreeMap::new();
@@ -5761,6 +5777,20 @@ pub(crate) fn aggregate_record(
             acc.io_seen = true;
             acc.io_peak = acc.io_peak.max(bps);
             acc.io_total += bps * dt;
+        }
+        if let Some(n) = s.fd {
+            acc.fd_peak = Some(acc.fd_peak.unwrap_or(0).max(n));
+        }
+        if let Some(n) = s.threads {
+            acc.threads_peak = Some(acc.threads_peak.unwrap_or(0).max(n));
+        }
+        if let Some(n) = s.conn {
+            acc.conn_peak = Some(acc.conn_peak.unwrap_or(0).max(n));
+        }
+        if let Some(bps) = s.net_bps {
+            acc.net_seen = true;
+            acc.net_peak = acc.net_peak.max(bps);
+            acc.net_total += bps * dt;
         }
     }
     let cpu_time = |acc: &Acc| {
@@ -5784,6 +5814,11 @@ pub(crate) fn aggregate_record(
                 rss_peak_mb: acc.rss_seen.iter().cloned().reduce(f64::max),
                 io_peak_bps: acc.io_seen.then_some(acc.io_peak),
                 io_total_bytes: (acc.io_seen && dt > 0.0).then_some(acc.io_total),
+                fd_peak: acc.fd_peak,
+                threads_peak: acc.threads_peak,
+                conn_peak: acc.conn_peak,
+                net_peak_bps: acc.net_seen.then_some(acc.net_peak),
+                net_total_bytes: (acc.net_seen && dt > 0.0).then_some(acc.net_total),
             }
         })
         .collect();
@@ -5793,6 +5828,17 @@ pub(crate) fn aggregate_record(
             // --top io ranks by bytes moved — the window question "who
             // hammered the disk"
             crate::cli::TopMetric::Io => r.io_total_bytes.unwrap_or(f64::NEG_INFINITY),
+            // the recorded columns rank by their high-water marks — a
+            // leak's face is its peak — except net, which integrates
+            // like the disk total ("who pushed the bytes")
+            crate::cli::TopMetric::Fd => r.fd_peak.map(|v| v as f64).unwrap_or(f64::NEG_INFINITY),
+            crate::cli::TopMetric::Threads => {
+                r.threads_peak.map(|v| v as f64).unwrap_or(f64::NEG_INFINITY)
+            }
+            crate::cli::TopMetric::Conn => {
+                r.conn_peak.map(|v| v as f64).unwrap_or(f64::NEG_INFINITY)
+            }
+            crate::cli::TopMetric::Net => r.net_total_bytes.unwrap_or(f64::NEG_INFINITY),
             // everything else ranks by integrated CPU-time — the window
             // question is "who spent the core", not "who idled highest"
             _ => r.cpu_seconds.unwrap_or(f64::NEG_INFINITY),
@@ -7959,12 +8005,30 @@ fn main() {
             );
             std::process::exit(4);
         }
+        let agg_metric = cli.top.unwrap_or(cli::TopMetric::Cpu);
         if !matches!(
-            cli.top.unwrap_or(cli::TopMetric::Cpu),
-            cli::TopMetric::Cpu | cli::TopMetric::Mem | cli::TopMetric::Io
+            agg_metric,
+            cli::TopMetric::Cpu
+                | cli::TopMetric::Mem
+                | cli::TopMetric::Io
+                | cli::TopMetric::Fd
+                | cli::TopMetric::Threads
+                | cli::TopMetric::Conn
+                | cli::TopMetric::Net
         ) {
             eprintln!(
-                "--agg ranks by --top cpu (integrated CPU-time), --top mem (peak RSS) or --top io (bytes moved); the recording carries no other metric"
+                "--agg ranks by --top cpu (integrated CPU-time), --top mem (peak RSS), --top io (bytes moved) or the recorded columns fd/threads/conn/net (peak counts, net integrates bytes); the live-only metrics don't apply to a window"
+            );
+            std::process::exit(4);
+        }
+        if cli.compare.is_some()
+            && matches!(
+                agg_metric,
+                cli::TopMetric::Fd | cli::TopMetric::Threads | cli::TopMetric::Conn | cli::TopMetric::Net
+            )
+        {
+            eprintln!(
+                "--agg --compare ranks the |delta| by cpu-time/rss-peak/io-total; the fd/thread/conn/net columns don't fold into the delta board yet — drop --top or compare by the older three"
             );
             std::process::exit(4);
         }
@@ -8295,6 +8359,10 @@ fn main() {
         let ranked_by = match metric {
             cli::TopMetric::Mem => "rss_peak_mb",
             cli::TopMetric::Io => "io_total_bytes",
+            cli::TopMetric::Fd => "fd_peak",
+            cli::TopMetric::Threads => "threads_peak",
+            cli::TopMetric::Conn => "conn_peak",
+            cli::TopMetric::Net => "net_total_bytes",
             _ => "cpu_seconds",
         };
         if cli.by_user {
@@ -8321,6 +8389,36 @@ fn main() {
                 write_out(&render::render_user_agg(&rows, &painter, uheader));
             }
             std::process::exit(0);
+        }
+        // the recorded-column ranks need the columns to exist: arming
+        // --top fd over a file without fd readings is refused by name
+        // (the file was recorded without --record-fds), never ranked
+        // into an all-zero board
+        let column = match metric {
+            cli::TopMetric::Fd => ("--top fd", "--record-fds", samples.iter().any(|s| s.fd.is_some())),
+            cli::TopMetric::Threads => (
+                "--top threads",
+                "--record is enough (threads ride every recording)",
+                samples.iter().any(|s| s.threads.is_some()),
+            ),
+            cli::TopMetric::Conn => (
+                "--top conn",
+                "--record-conns",
+                samples.iter().any(|s| s.conn.is_some()),
+            ),
+            cli::TopMetric::Net => (
+                "--top net",
+                "--record-net",
+                samples.iter().any(|s| s.net_bps.is_some()),
+            ),
+            _ => ("", "", true),
+        };
+        if !column.2 {
+            eprintln!(
+                "{} ranks by the recorded column; this recording carries none of it (record with {}) — the file was made before the column existed or the flag was off",
+                column.0, column.1
+            );
+            std::process::exit(5);
         }
         let rows = aggregate_record(&samples, metric, cli.count.unwrap_or(15));
         if cli.json {
@@ -11316,7 +11414,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(
             lines[0],
-            "name,pid,samples,cpu_avg_pct,cpu_peak_pct,cpu_seconds,rss_avg_mb,rss_peak_mb,io_peak_bps,io_total_bytes"
+            "name,pid,samples,cpu_avg_pct,cpu_peak_pct,cpu_seconds,rss_avg_mb,rss_peak_mb,io_peak_bps,io_total_bytes,fd_peak,threads_peak,conn_peak,net_peak_bps,net_total_bytes"
         );
         assert!(lines[1].starts_with("hog,1,3,90.00,90.00,27.00,510.00,520.00"), "{csv}");
         let md = render::render_record_agg_markdown(&rows);
@@ -12690,6 +12788,69 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
     }
 
     #[test]
+    fn aggregate_record_ranks_by_the_recorded_columns() {
+        // an fd/thread/conn/net-carrying recording: the peaks rank, net
+        // integrates like the disk total
+        let s = |at: i64, pid: i32, name: &str, fd: Option<u64>, thr: Option<u32>,
+                 conn: Option<u64>, net: Option<f64>| ProcSample {
+            at,
+            pid,
+            name: name.into(),
+            cpu: None,
+            rss_mb: None,
+            user: None,
+            io_bps: None,
+            fd,
+            threads: thr,
+            conn,
+            net_bps: net,
+        };
+        let samples: Vec<ProcSample> = (0..6)
+            .flat_map(|i| {
+                [
+                    s(i * 10, 1, "hoarder", Some(400 + i as u64 * 20), Some(30), Some(5), Some(524_288.0)),
+                    s(i * 10, 2, "spawner", Some(100), Some(90), Some(80), Some(2_097_152.0)),
+                ]
+            })
+            .collect();
+        let rows = aggregate_record(&samples, crate::cli::TopMetric::Fd, 10);
+        assert_eq!(rows[0].name, "hoarder", "peak 500 outranks 100: {rows:?}");
+        assert_eq!(rows[0].fd_peak, Some(500));
+        let rows = aggregate_record(&samples, crate::cli::TopMetric::Threads, 10);
+        assert_eq!(rows[0].name, "spawner", "threads 90 outranks 30");
+        let rows = aggregate_record(&samples, crate::cli::TopMetric::Conn, 10);
+        assert_eq!(rows[0].name, "spawner", "conns 80 outranks 5");
+        let rows = aggregate_record(&samples, crate::cli::TopMetric::Net, 10);
+        assert_eq!(rows[0].name, "spawner", "2 MB/s × 60s integrates to the top total");
+        assert_eq!(rows[0].net_total_bytes, Some(2_097_152.0 * 60.0));
+        assert_eq!(rows[0].net_peak_bps, Some(2_097_152.0));
+
+        // the five new columns ride the text board with "-" for a
+        // recording that carries none of them
+        let plain: Vec<ProcSample> = (0..3)
+            .map(|i| ProcSample {
+                at: i * 10,
+                pid: 5,
+                name: "quiet".into(),
+                cpu: Some(1.0),
+                rss_mb: None,
+                user: None,
+                io_bps: None,
+                fd: None,
+                threads: None,
+                conn: None,
+                net_bps: None,
+            })
+            .collect();
+        let rows = aggregate_record(&plain, crate::cli::TopMetric::Cpu, 10);
+        let p = render::Painter::new(false);
+        let text = render::render_record_agg(&rows, &p, None);
+        for col in ["FD PEAK", "THR PEAK", "CONN PEAK", "NET PEAK", "NET TOTAL"] {
+            assert!(text.contains(col), "{col} missing: {text}");
+        }
+    }
+
+    #[test]
     fn aggregate_record_ranks_io_by_bytes_moved() {
         let s = |at: i64, pid: i32, name: &str, io: Option<f64>| ProcSample {
             at,
@@ -12737,8 +12898,17 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert!(text.contains("IO PEAK") && text.contains("IO TOTAL"), "{text}");
         let csv = render::render_record_agg_csv(&rows);
         let mut lines = csv.lines();
-        assert!(lines.next().unwrap().ends_with("io_peak_bps,io_total_bytes"), "{csv}");
-        assert!(lines.next().unwrap().ends_with(",,,"), "empty io cells: {csv}");
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .ends_with("io_peak_bps,io_total_bytes,fd_peak,threads_peak,conn_peak,net_peak_bps,net_total_bytes"),
+            "{csv}"
+        );
+        assert!(
+            lines.next().unwrap().ends_with(",,,,,,"),
+            "empty io and recorded-column cells: {csv}"
+        );
     }
 
     #[test]

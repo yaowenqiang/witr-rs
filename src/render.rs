@@ -1064,15 +1064,21 @@ pub fn render_record_agg(
         .max(8);
     let iopk_w = rows.iter().map(|r| agg_cell_io_peak(r).len()).max().unwrap_or(7).max(7);
     let iotot_w = rows.iter().map(|r| agg_cell_io_total(r).len()).max().unwrap_or(8).max(8);
+    let fd_w = rows.iter().map(|r| agg_cell_fd(r).len()).max().unwrap_or(2).max(2);
+    let thr_w = rows.iter().map(|r| agg_cell_threads(r).len()).max().unwrap_or(3).max(3);
+    let conn_w = rows.iter().map(|r| agg_cell_conn(r).len()).max().unwrap_or(4).max(4);
+    let netpk_w = rows.iter().map(|r| agg_cell_net_peak(r).len()).max().unwrap_or(7).max(7);
+    let nettot_w = rows.iter().map(|r| agg_cell_net_total(r).len()).max().unwrap_or(8).max(8);
     let _ = writeln!(
         out,
-        "{:<name_w$}  {:>pid_w$}  {:>samp_w$}  {:>cpu_w$}  {:>time_w$}  {:>rss_w$}  {:>iopk_w$}  {:>iotot_w$}",
+        "{:<name_w$}  {:>pid_w$}  {:>samp_w$}  {:>cpu_w$}  {:>time_w$}  {:>rss_w$}  {:>iopk_w$}  {:>iotot_w$}  {:>fd_w$}  {:>thr_w$}  {:>conn_w$}  {:>netpk_w$}  {:>nettot_w$}",
         "NAME", "PID", "SAMPLES", "CPU% AVG/PEAK", "CPU-TIME", "RSS AVG/PEAK", "IO PEAK", "IO TOTAL",
+        "FD PEAK", "THR PEAK", "CONN PEAK", "NET PEAK", "NET TOTAL",
     );
     for r in rows {
         let _ = writeln!(
             out,
-            "{:<name_w$}  {:>pid_w$}  {:>samp_w$}  {:>cpu_w$}  {:>time_w$}  {:>rss_w$}  {:>iopk_w$}  {:>iotot_w$}",
+            "{:<name_w$}  {:>pid_w$}  {:>samp_w$}  {:>cpu_w$}  {:>time_w$}  {:>rss_w$}  {:>iopk_w$}  {:>iotot_w$}  {:>fd_w$}  {:>thr_w$}  {:>conn_w$}  {:>netpk_w$}  {:>nettot_w$}",
             p.bold(&r.name),
             r.pid,
             r.samples,
@@ -1081,6 +1087,11 @@ pub fn render_record_agg(
             agg_cell_rss(r),
             agg_cell_io_peak(r),
             agg_cell_io_total(r),
+            agg_cell_fd(r),
+            agg_cell_threads(r),
+            agg_cell_conn(r),
+            agg_cell_net_peak(r),
+            agg_cell_net_total(r),
         );
     }
     out
@@ -1097,6 +1108,36 @@ fn agg_cell_io_peak(r: &crate::RecordAgg) -> String {
 /// Integrated bytes moved over the window ("4.2G").
 fn agg_cell_io_total(r: &crate::RecordAgg) -> String {
     r.io_total_bytes
+        .map(|v| crate::util::fmt_bytes(v as u64))
+        .unwrap_or_else(|| "-".into())
+}
+
+/// Peak open fds ("850"), "-" when the recording carried no counts
+/// (recorded without --record-fds).
+fn agg_cell_fd(r: &crate::RecordAgg) -> String {
+    r.fd_peak.map(|v| format!("{v}")).unwrap_or_else(|| "-".into())
+}
+
+/// Peak thread count.
+fn agg_cell_threads(r: &crate::RecordAgg) -> String {
+    r.threads_peak.map(|v| format!("{v}")).unwrap_or_else(|| "-".into())
+}
+
+/// Peak established connections.
+fn agg_cell_conn(r: &crate::RecordAgg) -> String {
+    r.conn_peak.map(|v| format!("{v}")).unwrap_or_else(|| "-".into())
+}
+
+/// Peak TCP rate ("3.2M/s").
+fn agg_cell_net_peak(r: &crate::RecordAgg) -> String {
+    r.net_peak_bps
+        .map(|v| format!("{}/s", crate::util::fmt_bytes(v as u64)))
+        .unwrap_or_else(|| "-".into())
+}
+
+/// Integrated bytes over the NIC ("4.2G").
+fn agg_cell_net_total(r: &crate::RecordAgg) -> String {
+    r.net_total_bytes
         .map(|v| crate::util::fmt_bytes(v as u64))
         .unwrap_or_else(|| "-".into())
 }
@@ -2347,12 +2388,14 @@ pub fn render_replay_check_markdown(episodes: &[crate::ReplayEpisode]) -> String
 /// `--agg --csv`: raw numbers, machine consumers sort their own way.
 pub fn render_record_agg_csv(rows: &[crate::RecordAgg]) -> String {
     let mut out = String::from(
-        "name,pid,samples,cpu_avg_pct,cpu_peak_pct,cpu_seconds,rss_avg_mb,rss_peak_mb,io_peak_bps,io_total_bytes\n",
+        "name,pid,samples,cpu_avg_pct,cpu_peak_pct,cpu_seconds,rss_avg_mb,rss_peak_mb,io_peak_bps,io_total_bytes,fd_peak,threads_peak,conn_peak,net_peak_bps,net_total_bytes\n",
     );
     for r in rows {
         let f = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_default();
+        let u = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_default();
+        let t = |v: Option<u32>| v.map(|x| x.to_string()).unwrap_or_default();
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_field(&r.name),
             r.pid,
             r.samples,
@@ -2363,6 +2406,11 @@ pub fn render_record_agg_csv(rows: &[crate::RecordAgg]) -> String {
             f(r.rss_peak_mb),
             f(r.io_peak_bps),
             f(r.io_total_bytes),
+            u(r.fd_peak),
+            t(r.threads_peak),
+            u(r.conn_peak),
+            f(r.net_peak_bps),
+            f(r.net_total_bytes),
         ));
     }
     out
@@ -2371,12 +2419,12 @@ pub fn render_record_agg_csv(rows: &[crate::RecordAgg]) -> String {
 /// `--agg --markdown`: the same rows pasted into docs and issues.
 pub fn render_record_agg_markdown(rows: &[crate::RecordAgg]) -> String {
     let mut out = String::from(
-        "| NAME | PID | SAMPLES | CPU% AVG/PEAK | CPU-TIME | RSS AVG/PEAK | IO PEAK | IO TOTAL |\n|---|---|---|---|---|---|---|---|\n",
+        "| NAME | PID | SAMPLES | CPU% AVG/PEAK | CPU-TIME | RSS AVG/PEAK | IO PEAK | IO TOTAL | FD PEAK | THR PEAK | CONN PEAK | NET PEAK | NET TOTAL |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for r in rows {
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.name.replace('|', "\\|"),
             r.pid,
             r.samples,
@@ -2385,6 +2433,11 @@ pub fn render_record_agg_markdown(rows: &[crate::RecordAgg]) -> String {
             agg_cell_rss(r),
             agg_cell_io_peak(r),
             agg_cell_io_total(r),
+            agg_cell_fd(r),
+            agg_cell_threads(r),
+            agg_cell_conn(r),
+            agg_cell_net_peak(r),
+            agg_cell_net_total(r),
         );
     }
     out
