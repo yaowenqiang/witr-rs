@@ -8499,35 +8499,10 @@ fn main() {
             cli::TopMetric::Net => "net_total_bytes",
             _ => "cpu_seconds",
         };
-        if cli.by_user {
-            // the same recording rolled up by owner: per-tick sums mean
-            // the RSS column reads as the user's simultaneous footprint
-            let rows = aggregate_record_by_user(&samples, metric, cli.count.unwrap_or(15));
-            if cli.json {
-                let doc = serde_json::json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "generated_at": util::now_unix(),
-                    "source": agg_paths,
-                    "window": {"from": window_from, "to": window_to, "ticks": ticks},
-                    "ranked_by": ranked_by,
-                    "user_count": rows.len(),
-                    "users": rows,
-                });
-                write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
-            } else if cli.csv {
-                write_out(&render::render_user_agg_csv(&rows));
-            } else if cli.markdown {
-                write_out(&render::render_user_agg_markdown(&rows));
-            } else {
-                let uheader = Some((path.as_str(), samples.len()));
-                write_out(&render::render_user_agg(&rows, &painter, uheader));
-            }
-            std::process::exit(0);
-        }
-        // the recorded-column ranks need the columns to exist: arming
-        // --top fd over a file without fd readings is refused by name
-        // (the file was recorded without --record-fds), never ranked
-        // into an all-zero board
+        // the recorded-column ranks need the columns to exist — the
+        // by-user board and the identity board share the rule: arming
+        // --top fd over a file without fd readings is refused by name,
+        // never ranked into an all-zero board
         let column = match metric {
             cli::TopMetric::Fd => ("--top fd", "--record-fds", samples.iter().any(|s| s.fd.is_some())),
             cli::TopMetric::Threads => (
@@ -8553,6 +8528,31 @@ fn main() {
                 column.0, column.1
             );
             std::process::exit(5);
+        }
+        if cli.by_user {
+            // the same recording rolled up by owner: per-tick sums mean
+            // the RSS column reads as the user's simultaneous footprint
+            let rows = aggregate_record_by_user(&samples, metric, cli.count.unwrap_or(15));
+            if cli.json {
+                let doc = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "generated_at": util::now_unix(),
+                    "source": agg_paths,
+                    "window": {"from": window_from, "to": window_to, "ticks": ticks},
+                    "ranked_by": ranked_by,
+                    "user_count": rows.len(),
+                    "users": rows,
+                });
+                write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+            } else if cli.csv {
+                write_out(&render::render_user_agg_csv(&rows));
+            } else if cli.markdown {
+                write_out(&render::render_user_agg_markdown(&rows));
+            } else {
+                let uheader = Some((path.as_str(), samples.len()));
+                write_out(&render::render_user_agg(&rows, &painter, uheader));
+            }
+            std::process::exit(0);
         }
         let rows = aggregate_record(&samples, metric, cli.count.unwrap_or(15));
         if cli.json {
