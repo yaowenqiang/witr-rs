@@ -5965,27 +5965,65 @@ fn heat_color(v: f64) -> String {
     )
 }
 
-/// The top-identities × time CPU% heatmap: rows ranked by total CPU over
-/// the file, one cell per sample. Bursts get a face — which process was
-/// the spike — that the machine-level curves can't name.
-fn proc_heatmap_svg(samples: &[ProcSample]) -> String {
-    // rank identities by total cpu across the file, keep the top 12
-    let mut totals: std::collections::HashMap<Pid, (String, f64)> =
+/// Which per-process column a heatmap faces. cpu keeps its total-based
+/// rank (CPU-seconds is the burst's measure); the counts and rates rank
+/// by peak — a leak's face is its high-water mark, not its sum.
+#[derive(Clone, Copy, PartialEq)]
+enum HeatMetric {
+    Cpu,
+    Fd,
+    Threads,
+    Conns,
+    Net,
+}
+
+impl HeatMetric {
+    fn value(self, s: &ProcSample) -> Option<f64> {
+        match self {
+            HeatMetric::Cpu => s.cpu,
+            HeatMetric::Fd => s.fd.map(|v| v as f64),
+            HeatMetric::Threads => s.threads.map(|v| v as f64),
+            HeatMetric::Conns => s.conn.map(|v| v as f64),
+            HeatMetric::Net => s.net_bps,
+        }
+    }
+
+    fn title(self) -> String {
+        match self {
+            HeatMetric::Cpu => "cpu %".to_string(),
+            HeatMetric::Fd => "open fds".to_string(),
+            HeatMetric::Threads => "threads".to_string(),
+            HeatMetric::Conns => "established conns".to_string(),
+            HeatMetric::Net => "TCP MB/s".to_string(),
+        }
+    }
+}
+
+/// The top-identities × time per-process heatmap for one column: rows
+/// ranked (total cpu / peak otherwise) across the file, one cell per
+/// sample. Bursts and leaks get a face — which process, when — that the
+/// machine-level curves can't name.
+fn proc_heatmap_svg(samples: &[ProcSample], metric: HeatMetric) -> String {
+    // rank identities: cpu by total, the rest by peak
+    let mut acc: std::collections::HashMap<Pid, (String, f64)> =
         std::collections::HashMap::new();
-    for s in samples.iter().filter(|s| s.cpu.is_some()) {
-        totals
-            .entry(s.pid)
-            .and_modify(|(n, t)| {
-                *t += s.cpu.unwrap_or(0.0);
+    for (s, v) in samples.iter().filter_map(|s| metric.value(s).map(|v| (s, v))) {
+        acc.entry(s.pid)
+            .and_modify(|(n, a)| {
                 if n.is_empty() {
                     *n = s.name.clone();
                 }
+                *a = if metric == HeatMetric::Cpu {
+                    *a + s.cpu.unwrap_or(0.0)
+                } else {
+                    a.max(v)
+                };
             })
-            .or_insert((s.name.clone(), s.cpu.unwrap_or(0.0)));
+            .or_insert((s.name.clone(), v));
     }
-    let mut top: Vec<(Pid, String, f64)> = totals
+    let mut top: Vec<(Pid, String, f64)> = acc
         .into_iter()
-        .map(|(pid, (name, t))| (pid, name, t))
+        .map(|(pid, (name, a))| (pid, name, a))
         .collect();
     top.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
     top.truncate(12);
@@ -5994,7 +6032,11 @@ fn proc_heatmap_svg(samples: &[ProcSample]) -> String {
     }
     let t0 = samples.iter().map(|s| s.at).min().unwrap_or(0);
     let t1 = samples.iter().map(|s| s.at).max().unwrap_or(t0).max(t0 + 1);
-    let peak = samples.iter().filter_map(|s| s.cpu).fold(0.0f64, f64::max);
+    let peak = samples
+        .iter()
+        .filter_map(|s| metric.value(s))
+        .fold(0.0f64, f64::max)
+        .max(1.0);
     let (w, label_w, cell_h, top_h) = (900.0, 170.0, 20.0, 30.0);
     let rows = top.len() as f64;
     let h = top_h + cell_h * rows + 24.0;
@@ -6002,39 +6044,71 @@ fn proc_heatmap_svg(samples: &[ProcSample]) -> String {
     let x = |t: i64| label_w + (t - t0) as f64 / span * (w - label_w - 12.0);
     let at = |t: i64| crate::util::fmt_time(t).get(11..16).unwrap_or("").to_string();
     let rank = |pid: Pid| top.iter().position(|(p, _, _)| *p == pid);
+    // the per-row label carries the rank measure: cpu the integral, the
+    // rest the peak
+    let rank_label = |a: f64| {
+        if metric == HeatMetric::Cpu {
+            format!("({a:.0}%)")
+        } else if metric == HeatMetric::Net {
+            format!("({} MB/s)", a / 1048576.0)
+        } else {
+            format!("({a:.0})")
+        }
+    };
 
     let mut svg = format!(
         "<div style=\"display:inline-block;margin:8px\"><svg width=\"{w}\" height=\"{h:.0}\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"ui-monospace,Menlo,monospace\">\
-<text x=\"6\" y=\"14\" font-size=\"12\" fill=\"#8899a6\">top {} processes · cpu % · peak {peak:.1}%</text>",
-        top.len()
+<text x=\"6\" y=\"14\" font-size=\"12\" fill=\"#8899a6\">top {} processes · {} · peak {}</text>",
+        top.len(),
+        metric.title(),
+        if metric == HeatMetric::Cpu {
+            format!("{peak:.1}%")
+        } else if metric == HeatMetric::Net {
+            format!("{:.1}MB/s", peak / 1048576.0)
+        } else {
+            format!("{peak:.0}")
+        },
     );
-    for (i, (_, name, total)) in top.iter().enumerate() {
+    for (i, (_, name, a)) in top.iter().enumerate() {
         let y = top_h + cell_h * i as f64;
         svg.push_str(&format!(
-            "<text x=\"4\" y=\"{:.1}\" font-size=\"11\" fill=\"#e1e8ed\">{} ({total:.0}%)</text>",
+            "<text x=\"4\" y=\"{:.1}\" font-size=\"11\" fill=\"#e1e8ed\">{} {}</text>",
             y + 14.0,
-            crate::render::html_escape(name)
+            crate::render::html_escape(name),
+            rank_label(*a),
         ));
     }
     for s in samples {
         let Some(ri) = rank(s.pid) else {
             continue;
         };
-        let Some(v) = s.cpu else {
+        let Some(v) = metric.value(s) else {
             continue;
         };
         // half-cell-wide tiles with a 1px gutter — reads as a grid, keeps
-        // the SVG from doubling as a wall of fill
+        // the SVG from doubling as a wall of fill. cpu is already 0-100;
+        // the other columns normalize against the column's peak
+        let color = if metric == HeatMetric::Cpu {
+            heat_color(v)
+        } else {
+            heat_color(v / peak * 100.0)
+        };
         let cw = ((w - label_w - 12.0) / span * 1000.0).max(2.0) / 1000.0;
         let x1 = x(s.at);
         let y = top_h + cell_h * ri as f64;
+        let shown = if metric == HeatMetric::Net {
+            format!("{:.2}MB/s", v / 1048576.0)
+        } else {
+            format!("{v:.0}")
+        };
         svg.push_str(&format!(
-            "<rect x=\"{x1:.1}\" y=\"{y:.1}\" width=\"{cw:.1}\" height=\"{:.1}\" fill=\"{}\"><title>{} (pid {}) · {} · {v:.1}%</title></rect>",
+            "<rect x=\"{x1:.1}\" y=\"{y:.1}\" width=\"{cw:.1}\" height=\"{:.1}\" fill=\"{}\"><title>{} (pid {}) · {} · {}</title></rect>",
             cell_h - 2.0,
-            heat_color(v),
+            color,
             crate::render::html_escape(&s.name),
             s.pid,
             at(s.at),
+            shown,
         ));
     }
     svg.push_str(&format!(
@@ -6126,7 +6200,30 @@ fn plot_html(points: &[SysPoint], proc_samples: &[ProcSample]) -> String {
     } else {
         ""
     };
-    let heatmap = proc_heatmap_svg(proc_samples);
+    // the cpu heatmap always rides process rows; the columns the
+    // opt-in recording flags capture get their own heatmaps only when
+    // the file actually carries readings — the leak's face rendered
+    // where the data exists
+    let mut heatmap = proc_heatmap_svg(proc_samples, HeatMetric::Cpu);
+    for (metric, carried) in [
+        (HeatMetric::Fd, proc_samples.iter().any(|s| s.fd.is_some())),
+        (
+            HeatMetric::Threads,
+            proc_samples.iter().any(|s| s.threads.is_some()),
+        ),
+        (
+            HeatMetric::Conns,
+            proc_samples.iter().any(|s| s.conn.is_some()),
+        ),
+        (
+            HeatMetric::Net,
+            proc_samples.iter().any(|s| s.net_bps.is_some()),
+        ),
+    ] {
+        if carried {
+            heatmap.push_str(&proc_heatmap_svg(proc_samples, metric));
+        }
+    }
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>witr-rs plot</title>\
 <style>body{{background:#15202b;font-family:ui-monospace,Menlo,monospace;color:#e1e8ed;margin:24px}}</style>\
@@ -12694,7 +12791,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             sample(200, 2, "hog", 95.0),
             sample(200, 1, "idle", 2.0),
         ];
-        let svg = proc_heatmap_svg(&samples);
+        let svg = proc_heatmap_svg(&samples, HeatMetric::Cpu);
         assert!(svg.contains("hog (185%)"), "the top row names the hog: {svg}");
         assert!(svg.contains("peak 95.0%"), "{svg}");
         assert!(svg.contains("idle (3%)"), "the low row still exists: {svg}");
@@ -12702,6 +12799,56 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             svg.contains("fill=\"#ff7") || svg.contains("fill=\"#fe"),
             "hot cells sit in the red family: {svg}"
         );
+
+        // an fd-carrying recording renders its own heatmap, ranked by
+        // peak handle count, colored against the column's peak
+        let mut fd_samples: Vec<ProcSample> = samples
+            .iter()
+            .map(|s| ProcSample {
+                at: s.at,
+                pid: s.pid,
+                name: s.name.clone(),
+                cpu: s.cpu,
+                rss_mb: s.rss_mb,
+                user: s.user.clone(),
+                io_bps: s.io_bps,
+                fd: None,
+                threads: s.threads,
+                conn: s.conn,
+                net_bps: s.net_bps,
+            })
+            .collect();
+        fd_samples.push(ProcSample {
+            at: 300,
+            pid: 7,
+            name: "hoarder".into(),
+            cpu: Some(2.0),
+            fd: Some(800),
+            rss_mb: None,
+            user: None,
+            io_bps: None,
+            threads: None,
+            conn: None,
+            net_bps: None,
+        });
+        fd_samples.push(ProcSample {
+            at: 400,
+            pid: 7,
+            name: "hoarder".into(),
+            cpu: Some(2.0),
+            fd: Some(900),
+            rss_mb: None,
+            user: None,
+            io_bps: None,
+            threads: None,
+            conn: None,
+            net_bps: None,
+        });
+        let svg = proc_heatmap_svg(&fd_samples, HeatMetric::Fd);
+        assert!(svg.contains("open fds"), "{svg}");
+        assert!(svg.contains("hoarder (900)"), "peak ranks first: {svg}");
+        assert!(svg.contains("peak 900"), "{svg}");
+        assert!(svg.contains("· 900"), "{svg}");
     }
 
     #[test]
