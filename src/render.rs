@@ -1684,6 +1684,26 @@ fn diff_cell_io(pair: (Option<f64>, Option<f64>)) -> String {
     diff_cell(pair, &|b| crate::util::fmt_bytes(b as u64))
 }
 
+/// Peak-count face-off ("400 → 900"), "-" when neither side carried the
+/// column.
+fn diff_cell_peak(pair: (Option<u64>, Option<u64>)) -> String {
+    let side = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+    format!("{} → {}", side(pair.0), side(pair.1))
+}
+
+/// Thread-count face-off.
+fn diff_cell_threads(pair: (Option<u32>, Option<u32>)) -> String {
+    let side = |v: Option<u32>| v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+    format!("{} → {}", side(pair.0), side(pair.1))
+}
+
+/// NIC-bytes face-off, human-scaled like the disk total.
+fn diff_cell_net(pair: (Option<f64>, Option<f64>)) -> String {
+    let side =
+        |v: Option<f64>| v.map(|x| crate::util::fmt_bytes(x as u64)).unwrap_or_else(|| "-".into());
+    format!("{} → {}", side(pair.0), side(pair.1))
+}
+
 /// The `--agg --compare` board: two windows side by side, |Δ|-ranked,
 /// NEW and GONE named instead of implied by dashes.
 pub fn render_compare(
@@ -1711,10 +1731,14 @@ pub fn render_compare(
         .max()
         .unwrap_or(4)
         .clamp(4, 40);
+    let fd_w = rows.iter().map(|r| diff_cell_peak(r.fd_peak).len()).max().unwrap_or(8).max(8);
+    let thr_w = rows.iter().map(|r| diff_cell_threads(r.threads_peak).len()).max().unwrap_or(9).max(9);
+    let conn_w = rows.iter().map(|r| diff_cell_peak(r.conn_peak).len()).max().unwrap_or(10).max(10);
+    let net_w = rows.iter().map(|r| diff_cell_net(r.net_total_bytes).len()).max().unwrap_or(9).max(9);
     let _ = writeln!(
         out,
-        "{:<key_w$}  {:>5}  {:>15}  {:>13}  {:>13}",
-        "NAME", "TICKS", "CPU-TIME", "RSS PEAK", "IO TOTAL",
+        "{:<key_w$}  {:>5}  {:>15}  {:>13}  {:>13}  {:>fd_w$}  {:>thr_w$}  {:>conn_w$}  {:>net_w$}",
+        "NAME", "TICKS", "CPU-TIME", "RSS PEAK", "IO TOTAL", "FD PEAK", "THR PEAK", "CONN PEAK", "NET TOTAL",
     );
     for r in rows {
         let label = if r.status.is_empty() {
@@ -1729,12 +1753,16 @@ pub fn render_compare(
         };
         let _ = writeln!(
             out,
-            "{:<key_w$}  {:>5}  {:>15}  {:>13}  {:>13}",
+            "{:<key_w$}  {:>5}  {:>15}  {:>13}  {:>13}  {:>fd_w$}  {:>thr_w$}  {:>conn_w$}  {:>net_w$}",
             label,
             r.ticks,
             diff_cell_cpu(r.cpu_seconds),
             diff_cell_mb(r.rss_peak_mb),
             diff_cell_io(r.io_total_bytes),
+            diff_cell_peak(r.fd_peak),
+            diff_cell_threads(r.threads_peak),
+            diff_cell_peak(r.conn_peak),
+            diff_cell_net(r.net_total_bytes),
         );
     }
     out
@@ -1743,12 +1771,14 @@ pub fn render_compare(
 /// `--agg --compare --csv`: both sides flat, consumers diff their own way.
 pub fn render_compare_csv(rows: &[crate::DiffRow]) -> String {
     let mut out = String::from(
-        "key,status,ticks,cpu_seconds_base,cpu_seconds,rss_peak_mb_base,rss_peak_mb,io_total_bytes_base,io_total_bytes\n",
+        "key,status,ticks,cpu_seconds_base,cpu_seconds,rss_peak_mb_base,rss_peak_mb,io_total_bytes_base,io_total_bytes,fd_peak_base,fd_peak,threads_peak_base,threads_peak,conn_peak_base,conn_peak,net_total_bytes_base,net_total_bytes\n",
     );
     for r in rows {
         let f = |v: Option<f64>| v.map(|x| format!("{x:.2}")).unwrap_or_default();
+        let u = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_default();
+        let t = |v: Option<u32>| v.map(|x| x.to_string()).unwrap_or_default();
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_field(&r.key),
             r.status,
             r.ticks,
@@ -1758,6 +1788,14 @@ pub fn render_compare_csv(rows: &[crate::DiffRow]) -> String {
             f(r.rss_peak_mb.1),
             f(r.io_total_bytes.0),
             f(r.io_total_bytes.1),
+            u(r.fd_peak.0),
+            u(r.fd_peak.1),
+            t(r.threads_peak.0),
+            t(r.threads_peak.1),
+            u(r.conn_peak.0),
+            u(r.conn_peak.1),
+            f(r.net_total_bytes.0),
+            f(r.net_total_bytes.1),
         ));
     }
     out
@@ -1766,18 +1804,22 @@ pub fn render_compare_csv(rows: &[crate::DiffRow]) -> String {
 /// `--agg --compare --markdown`.
 pub fn render_compare_markdown(rows: &[crate::DiffRow]) -> String {
     let mut out = String::from(
-        "| NAME | STATUS | TICKS | CPU-TIME | RSS PEAK | IO TOTAL |\n|---|---|---|---|---|---|\n",
+        "| NAME | STATUS | TICKS | CPU-TIME | RSS PEAK | IO TOTAL | FD PEAK | THR PEAK | CONN PEAK | NET TOTAL |\n|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for r in rows {
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.key.replace('|', "\\|"),
             if r.status.is_empty() { "-" } else { r.status },
             r.ticks,
             diff_cell_cpu(r.cpu_seconds),
             diff_cell_mb(r.rss_peak_mb),
             diff_cell_io(r.io_total_bytes),
+            diff_cell_peak(r.fd_peak),
+            diff_cell_threads(r.threads_peak),
+            diff_cell_peak(r.conn_peak),
+            diff_cell_net(r.net_total_bytes),
         );
     }
     out

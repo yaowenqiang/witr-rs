@@ -5074,21 +5074,50 @@ pub(crate) struct DiffRow {
     pub(crate) cpu_seconds: (Option<f64>, Option<f64>),
     pub(crate) rss_peak_mb: (Option<f64>, Option<f64>),
     pub(crate) io_total_bytes: (Option<f64>, Option<f64>),
+    pub(crate) fd_peak: (Option<u64>, Option<u64>),
+    pub(crate) threads_peak: (Option<u32>, Option<u32>),
+    pub(crate) conn_peak: (Option<u64>, Option<u64>),
+    pub(crate) net_total_bytes: (Option<f64>, Option<f64>),
 }
 
 /// Rank key: |Δ| of the chosen metric, missing side counting as zero —
 /// an identity that appeared or vanished moved by its whole value.
 fn diff_delta(row: &DiffRow, metric: crate::cli::TopMetric) -> f64 {
     let (a, b) = match metric {
-        crate::cli::TopMetric::Mem => row.rss_peak_mb,
+        crate::cli::TopMetric::Mem => (row.rss_peak_mb.0, row.rss_peak_mb.1),
         crate::cli::TopMetric::Io => row.io_total_bytes,
+        crate::cli::TopMetric::Fd => (
+            row.fd_peak.0.map(|v| v as f64),
+            row.fd_peak.1.map(|v| v as f64),
+        ),
+        crate::cli::TopMetric::Threads => (
+            row.threads_peak.0.map(|v| v as f64),
+            row.threads_peak.1.map(|v| v as f64),
+        ),
+        crate::cli::TopMetric::Conn => (
+            row.conn_peak.0.map(|v| v as f64),
+            row.conn_peak.1.map(|v| v as f64),
+        ),
+        crate::cli::TopMetric::Net => row.net_total_bytes,
         _ => row.cpu_seconds,
     };
     (b.unwrap_or(0.0) - a.unwrap_or(0.0)).abs()
 }
 
-/// One side of a compare join: (ticks, cpu seconds, rss peak MB, io total bytes).
-type SideWindow = (usize, Option<f64>, Option<f64>, Option<f64>);
+/// One side of a compare join: the window aggregates the delta board
+/// faces off. The recorded columns ride where the recording carries
+/// them (None elsewhere).
+#[derive(Default, Clone, Copy)]
+struct SideWindow {
+    ticks: usize,
+    cpu_seconds: Option<f64>,
+    rss_peak_mb: Option<f64>,
+    io_total_bytes: Option<f64>,
+    fd_peak: Option<u64>,
+    threads_peak: Option<u32>,
+    conn_peak: Option<u64>,
+    net_total_bytes: Option<f64>,
+}
 
 fn join_diff(
     base: Vec<(String, SideWindow)>,
@@ -5099,28 +5128,36 @@ fn join_diff(
     let mut rows: Vec<DiffRow> = Vec::new();
     let mut base: std::collections::BTreeMap<String, SideWindow> =
         base.into_iter().collect();
-    for (key, (ticks, cpu, rss, io)) in other {
+    for (key, w) in other {
         let old = base.remove(&key);
         let status = if old.is_some() { "" } else { "new" };
-        let (_, bc, br, bi) = old.unwrap_or((0, None, None, None));
+        let b = old.unwrap_or_default();
         rows.push(DiffRow {
             key,
             status,
-            ticks,
-            cpu_seconds: (bc, cpu),
-            rss_peak_mb: (br, rss),
-            io_total_bytes: (bi, io),
+            ticks: w.ticks,
+            cpu_seconds: (b.cpu_seconds, w.cpu_seconds),
+            rss_peak_mb: (b.rss_peak_mb, w.rss_peak_mb),
+            io_total_bytes: (b.io_total_bytes, w.io_total_bytes),
+            fd_peak: (b.fd_peak, w.fd_peak),
+            threads_peak: (b.threads_peak, w.threads_peak),
+            conn_peak: (b.conn_peak, w.conn_peak),
+            net_total_bytes: (b.net_total_bytes, w.net_total_bytes),
         });
     }
     // whatever remains in the base vanished
-    for (key, (bt, bc, br, bi)) in base {
+    for (key, b) in base {
         rows.push(DiffRow {
             key,
             status: "gone",
-            ticks: bt,
-            cpu_seconds: (bc, None),
-            rss_peak_mb: (br, None),
-            io_total_bytes: (bi, None),
+            ticks: b.ticks,
+            cpu_seconds: (b.cpu_seconds, None),
+            rss_peak_mb: (b.rss_peak_mb, None),
+            io_total_bytes: (b.io_total_bytes, None),
+            fd_peak: (b.fd_peak, None),
+            threads_peak: (b.threads_peak, None),
+            conn_peak: (b.conn_peak, None),
+            net_total_bytes: (b.net_total_bytes, None),
         });
     }
     rows.sort_by(|a, b| {
@@ -5147,7 +5184,16 @@ pub(crate) fn diff_identities(
             .map(|r| {
                 (
                     r.name,
-                    (r.samples, r.cpu_seconds, r.rss_peak_mb, r.io_total_bytes),
+                    SideWindow {
+                        ticks: r.samples,
+                        cpu_seconds: r.cpu_seconds,
+                        rss_peak_mb: r.rss_peak_mb,
+                        io_total_bytes: r.io_total_bytes,
+                        fd_peak: r.fd_peak,
+                        threads_peak: r.threads_peak,
+                        conn_peak: r.conn_peak,
+                        net_total_bytes: r.net_total_bytes,
+                    },
                 )
             })
             .collect()
@@ -5168,7 +5214,16 @@ pub(crate) fn diff_users(
             .map(|r| {
                 (
                     r.user,
-                    (r.samples, r.cpu_seconds, r.rss_peak_mb, r.io_total_bytes),
+                    SideWindow {
+                        ticks: r.samples,
+                        cpu_seconds: r.cpu_seconds,
+                        rss_peak_mb: r.rss_peak_mb,
+                        io_total_bytes: r.io_total_bytes,
+                        fd_peak: r.fd_peak,
+                        threads_peak: r.threads_peak,
+                        conn_peak: r.conn_peak,
+                        net_total_bytes: r.net_total_bytes,
+                    },
                 )
             })
             .collect()
@@ -5901,6 +5956,17 @@ pub(crate) struct UserAgg {
     /// Total bytes the user's processes moved, integrated over the
     /// window (rates × tick spacing).
     pub(crate) io_total_bytes: Option<f64>,
+    /// Peak of the per-tick fd-count sum — the user's simultaneous
+    /// handle footprint (the --record-fds recordings).
+    pub(crate) fd_peak: Option<u64>,
+    /// Peak of the per-tick thread-count sum.
+    pub(crate) threads_peak: Option<u32>,
+    /// Peak of the per-tick connection-count sum (the --record-conns
+    /// sessions).
+    pub(crate) conn_peak: Option<u64>,
+    /// Total bytes the user's processes pushed over the NIC, integrated
+    /// like the disk total (the --record-net sessions).
+    pub(crate) net_total_bytes: Option<f64>,
 }
 
 /// Fold a recording into per-user window aggregates, ranked best-first
@@ -5919,6 +5985,11 @@ pub(crate) fn aggregate_record_by_user(
         rss_per_tick: std::collections::BTreeMap<i64, f64>,
         io_per_tick: std::collections::BTreeMap<i64, f64>,
         io_total: f64,
+        fd_per_tick: std::collections::BTreeMap<i64, u64>,
+        thr_per_tick: std::collections::BTreeMap<i64, u32>,
+        conn_per_tick: std::collections::BTreeMap<i64, u64>,
+        net_total: f64,
+        net_seen: bool,
     }
     let dt = record_median_dt(samples);
     let mut groups: std::collections::BTreeMap<String, Acc> =
@@ -5937,6 +6008,19 @@ pub(crate) fn aggregate_record_by_user(
         if let Some(bps) = s.io_bps {
             *acc.io_per_tick.entry(s.at).or_default() += bps;
             acc.io_total += bps * dt;
+        }
+        if let Some(n) = s.fd {
+            *acc.fd_per_tick.entry(s.at).or_default() += n;
+        }
+        if let Some(n) = s.threads {
+            *acc.thr_per_tick.entry(s.at).or_default() += n;
+        }
+        if let Some(n) = s.conn {
+            *acc.conn_per_tick.entry(s.at).or_default() += n;
+        }
+        if let Some(bps) = s.net_bps {
+            acc.net_seen = true;
+            acc.net_total += bps * dt;
         }
     }
     let mut rows: Vec<UserAgg> = groups
@@ -5959,6 +6043,10 @@ pub(crate) fn aggregate_record_by_user(
                 io_peak_bps: io_vals.iter().cloned().reduce(f64::max),
                 io_total_bytes: (!acc.io_per_tick.is_empty() && dt > 0.0)
                     .then_some(acc.io_total),
+                fd_peak: acc.fd_per_tick.values().cloned().max(),
+                threads_peak: acc.thr_per_tick.values().cloned().max(),
+                conn_peak: acc.conn_per_tick.values().cloned().max(),
+                net_total_bytes: (acc.net_seen && dt > 0.0).then_some(acc.net_total),
                 user,
             }
         })
@@ -5967,6 +6055,14 @@ pub(crate) fn aggregate_record_by_user(
         let key = |r: &UserAgg| match metric {
             crate::cli::TopMetric::Mem => r.rss_peak_mb.unwrap_or(f64::NEG_INFINITY),
             crate::cli::TopMetric::Io => r.io_total_bytes.unwrap_or(f64::NEG_INFINITY),
+            crate::cli::TopMetric::Fd => r.fd_peak.map(|v| v as f64).unwrap_or(f64::NEG_INFINITY),
+            crate::cli::TopMetric::Threads => {
+                r.threads_peak.map(|v| v as f64).unwrap_or(f64::NEG_INFINITY)
+            }
+            crate::cli::TopMetric::Conn => {
+                r.conn_peak.map(|v| v as f64).unwrap_or(f64::NEG_INFINITY)
+            }
+            crate::cli::TopMetric::Net => r.net_total_bytes.unwrap_or(f64::NEG_INFINITY),
             _ => r.cpu_seconds.unwrap_or(f64::NEG_INFINITY),
         };
         key(b)
@@ -8021,17 +8117,7 @@ fn main() {
             );
             std::process::exit(4);
         }
-        if cli.compare.is_some()
-            && matches!(
-                agg_metric,
-                cli::TopMetric::Fd | cli::TopMetric::Threads | cli::TopMetric::Conn | cli::TopMetric::Net
-            )
-        {
-            eprintln!(
-                "--agg --compare ranks the |delta| by cpu-time/rss-peak/io-total; the fd/thread/conn/net columns don't fold into the delta board yet — drop --top or compare by the older three"
-            );
-            std::process::exit(4);
-        }
+
         // multi-file like --events-digest: consecutive watch sessions'
         // recordings concatenate into one aggregate ("this week" = the
         // three session files that make it up)
@@ -8306,6 +8392,42 @@ fn main() {
                 std::process::exit(5);
             }
             let metric = cli.top.unwrap_or(cli::TopMetric::Cpu);
+            // the recorded-column deltas need the columns on at least
+            // one side; a rank neither window can support is refused by
+            // name with the recording flag named
+            let (this_has, base_has, flag, record_flag) = match metric {
+                cli::TopMetric::Fd => (
+                    samples.iter().any(|s| s.fd.is_some()),
+                    other.iter().any(|s| s.fd.is_some()),
+                    "--top fd",
+                    "--record-fds",
+                ),
+                cli::TopMetric::Threads => (
+                    samples.iter().any(|s| s.threads.is_some()),
+                    other.iter().any(|s| s.threads.is_some()),
+                    "--top threads",
+                    "--record (threads ride every recording)",
+                ),
+                cli::TopMetric::Conn => (
+                    samples.iter().any(|s| s.conn.is_some()),
+                    other.iter().any(|s| s.conn.is_some()),
+                    "--top conn",
+                    "--record-conns",
+                ),
+                cli::TopMetric::Net => (
+                    samples.iter().any(|s| s.net_bps.is_some()),
+                    other.iter().any(|s| s.net_bps.is_some()),
+                    "--top net",
+                    "--record-net",
+                ),
+                _ => (true, true, "", ""),
+            };
+            if !this_has && !base_has {
+                eprintln!(
+                    "{flag} ranks by the recorded column; neither recording carries any of it (record with {record_flag}) — a delta of two empty columns is a wall of zeros"
+                );
+                std::process::exit(5);
+            }
             // (base, this): the --compare file is the base, the --agg
             // file is the window being judged
             let rows = if cli.by_user {
@@ -8323,6 +8445,10 @@ fn main() {
                     "ranked_by_delta_of": match metric {
                         cli::TopMetric::Mem => "rss_peak_mb",
                         cli::TopMetric::Io => "io_total_bytes",
+                        cli::TopMetric::Fd => "fd_peak",
+                        cli::TopMetric::Threads => "threads_peak",
+                        cli::TopMetric::Conn => "conn_peak",
+                        cli::TopMetric::Net => "net_total_bytes",
                         _ => "cpu_seconds",
                     },
                     "rows": rows,
@@ -8336,6 +8462,10 @@ fn main() {
                 let metric_word = match metric {
                     cli::TopMetric::Mem => "rss-peak",
                     cli::TopMetric::Io => "io-total",
+                    cli::TopMetric::Fd => "fd-peak",
+                    cli::TopMetric::Threads => "threads-peak",
+                    cli::TopMetric::Conn => "conn-peak",
+                    cli::TopMetric::Net => "net-total",
                     _ => "cpu-time",
                 };
                 write_out(&render::render_compare(
@@ -11596,6 +11726,67 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         );
         let by_user = render::render_compare(&rows, &p, Some(("this.csv", "last.csv", "rss-peak", true)));
         assert!(by_user.starts_with("compare by user · this.csv vs last.csv"), "{by_user}");
+    }
+
+    #[test]
+    fn compare_ranks_by_the_recorded_column_deltas() {
+        let s = |at: i64, pid: i32, name: &str, fd: Option<u64>, conn: Option<u64>,
+                 net: Option<f64>| ProcSample {
+            at,
+            pid,
+            name: name.into(),
+            cpu: None,
+            rss_mb: None,
+            user: None,
+            io_bps: None,
+            fd,
+            threads: None,
+            conn,
+            net_bps: net,
+        };
+        // base: steady at 100 fds; this week: hoarder climbed to 900 —
+        // the |Δ| of the fd peaks ranks it first over a NEW arrival
+        let base: Vec<ProcSample> = (0..6)
+            .map(|i| s(i * 10, 1, "steady", Some(100), Some(5), Some(262_144.0)))
+            .collect();
+        let this: Vec<ProcSample> = (0..6)
+            .flat_map(|i| {
+                [
+                    s(i * 10, 1, "steady", Some(100), Some(5), Some(262_144.0)),
+                    s(i * 10, 2, "hoarder", Some(400 + i as u64 * 100), Some(5), None),
+                ]
+            })
+            .collect();
+        let rows = diff_identities(&base, &this, crate::cli::TopMetric::Fd, 10);
+        assert_eq!(rows[0].key, "hoarder", "|Δfd| 900 ranks first: {rows:?}");
+        assert_eq!(rows[0].status, "new");
+        assert_eq!(rows[0].fd_peak, (None, Some(900)));
+        assert_eq!(rows[1].key, "steady");
+        assert_eq!(rows[1].fd_peak, (Some(100), Some(100)));
+
+        // net integrates both sides: doubled rate → the delta reads
+        let base_net: Vec<ProcSample> =
+            (0..6).map(|i| s(i * 10, 3, "mover", None, None, Some(1_048_576.0))).collect();
+        let this_net: Vec<ProcSample> =
+            (0..6).map(|i| s(i * 10, 3, "mover", None, None, Some(2_097_152.0))).collect();
+        let rows = diff_identities(&base_net, &this_net, crate::cli::TopMetric::Net, 10);
+        assert_eq!(rows[0].net_total_bytes, (Some(1_048_576.0 * 60.0), Some(2_097_152.0 * 60.0)));
+
+        // the board renders the five face-off columns; a side without
+        // the column shows the dash pair
+        let p = render::Painter::new(false);
+        let text = render::render_compare(&rows, &p, None);
+        for col in ["FD PEAK", "THR PEAK", "CONN PEAK", "NET TOTAL"] {
+            assert!(text.contains(col), "{col} missing: {text}");
+        }
+        assert!(text.contains("60.0M → 120.0M"), "{text}");
+        let csv = render::render_compare_csv(&rows);
+        assert!(
+            csv.contains("fd_peak_base,fd_peak,threads_peak_base,threads_peak,conn_peak_base,conn_peak,net_total_bytes_base,net_total_bytes"),
+            "{csv}"
+        );
+        let md = render::render_compare_markdown(&rows);
+        assert!(md.contains("| FD PEAK | THR PEAK | CONN PEAK | NET TOTAL |"), "{md}");
     }
 
     #[test]
