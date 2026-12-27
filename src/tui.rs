@@ -436,6 +436,8 @@ struct TuiApp {
     alert_deleted_gb: Option<f64>,
     /// --alert-exe-changed / --alert-new-remote: the security sentinels
     alert_exe_changed: bool,
+    /// --alert-user-procs: USER=N rules, parsed
+    alert_user_procs: Vec<(String, u64)>,
     alert_new_remote: bool,
     /// --state-file: the sentinel state's restart-surviving slice, loaded
     /// on start and written on exit
@@ -725,6 +727,8 @@ pub struct Seed {
     pub alert_deleted_gb: Option<f64>,
     /// --alert-exe-changed / --alert-new-remote: the security sentinels
     pub alert_exe_changed: bool,
+    /// --alert-user-procs: USER=N rules, parsed
+    pub alert_user_procs: Vec<(String, u64)>,
     pub alert_new_remote: bool,
     /// --state-file: the sentinel state's restart-surviving slice, loaded
     /// on start and written on exit (interactive sessions benefit from
@@ -843,6 +847,7 @@ impl Clone for Seed {
             alert_gpu_mem_pct: self.alert_gpu_mem_pct,
             alert_deleted_gb: self.alert_deleted_gb,
             alert_exe_changed: self.alert_exe_changed,
+            alert_user_procs: self.alert_user_procs.clone(),
             alert_new_remote: self.alert_new_remote,
             exit_state_slot: self.exit_state_slot.clone(),
             alert_leak: self.alert_leak,
@@ -961,6 +966,8 @@ impl Seed {
         self.alert_deleted_gb = cli.alert_deleted_gb;
         self.alert_timers_stale = cli.alert_timers_stale;
         self.alert_exe_changed = cli.alert_exe_changed;
+        self.alert_user_procs = crate::parse_user_procs_rules(&cli.alert_user_procs)
+            .unwrap_or_default();
         self.alert_new_remote = cli.alert_new_remote;
         self.alert_leak = cli.alert_leak;
         self.alert_fd_leak = cli.alert_fd_leak;
@@ -1128,6 +1135,7 @@ impl TuiApp {
             alert_gpu_mem_pct: seed.alert_gpu_mem_pct,
             alert_deleted_gb: seed.alert_deleted_gb,
             alert_exe_changed: seed.alert_exe_changed,
+            alert_user_procs: seed.alert_user_procs.clone(),
             alert_new_remote: seed.alert_new_remote,
             alert_leak: seed.alert_leak,
             alert_fd_leak: seed.alert_fd_leak,
@@ -1880,6 +1888,21 @@ impl TuiApp {
                             ));
                         }
                     }
+                }
+                // the per-user process-count sentinel: the fork bomb
+                // named by owner
+                if !self.alert_user_procs.is_empty() {
+                    picks.extend(
+                        crate::history::user_procs_alerts(
+                            &self.procs,
+                            &self.alert_user_procs,
+                            &mut self.sys_alert,
+                            self.alert_repeat,
+                            self.refresh.max(Duration::from_secs(1)).as_secs(),
+                        )
+                        .into_iter()
+                        .map(|(_, name, d, rec)| (0, name, d, rec)),
+                    );
                 }
                 // the security sentinels: binary replacement and
                 // first-contact remotes
@@ -11697,6 +11720,7 @@ mod tests {
                 alert_deleted_gb: None,
                 alert_timers_stale: None,
                 alert_exe_changed: false,
+                alert_user_procs: Vec::new(),
                 alert_new_remote: false,
                 state_file: None,
                 exit_state_slot: None,

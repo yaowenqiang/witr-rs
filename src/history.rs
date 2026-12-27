@@ -538,6 +538,9 @@ pub struct SysAlertState {
     /// three siblings (mem/fd/threads) judge independently. Process exits
     /// drop the entry; a returning process re-arms from zero.
     pub leak_seen: std::collections::HashMap<(u8, Pid), (u32, bool, u32)>,
+    /// The per-user process-count sentinel's latches: user → (streak,
+    /// firing, fired-secs) — the leak trio's shape, keyed by owner.
+    pub user_procs_seen: std::collections::HashMap<String, (u32, bool, u32)>,
     /// The exe-change sentinel's baseline: exe path → (mtime secs, sha256).
     /// A path whose mtime moved re-hashes; a different hash is the
     /// replacement signal. Paths no longer running are dropped per tick.
@@ -1177,6 +1180,58 @@ pub fn leak_alert_picks(
     state
         .leak_seen
         .retain(|(kind_key, pid), _| *kind_key == kind.key() && live.contains(pid));
+    out
+}
+
+/// The per-user process-count sentinel's tick: count each owner's
+/// visible processes, run the shared "5 samples + latch" edge over the
+/// armed users' counts, and name the owner. The machine count sentinel
+/// answers "the box has too many processes"; this one answers "whose
+/// fault" — the fork bomb the machine total hides.
+pub fn user_procs_alerts(
+    procs: &[crate::model::Process],
+    rules: &[(String, u64)],
+    state: &mut SysAlertState,
+    repeat_secs: Option<u64>,
+    interval_secs: u64,
+) -> Vec<(crate::model::Pid, String, String, bool)> {
+    let mut out = Vec::new();
+    for (user, limit) in rules {
+        let count = procs
+            .iter()
+            .filter(|p| p.user.as_deref() == Some(user.as_str()))
+            .count();
+        let seen = state
+            .user_procs_seen
+            .entry(user.clone())
+            .or_default();
+        let edge = alert_cycle_repeat(
+            &mut seen.0,
+            &mut seen.1,
+            count > *limit as usize,
+            &mut seen.2,
+            repeat_secs,
+            interval_secs,
+        );
+        match edge {
+            AlertEdge::Fire => out.push((
+                0,
+                "system".to_string(),
+                format!(
+                    "user {user}: {count} processes above {limit} for {}s",
+                    ALERT_CYCLES as u64 * interval_secs.max(1)
+                ),
+                false,
+            )),
+            AlertEdge::Recover => out.push((
+                0,
+                "system".to_string(),
+                format!("user {user} back under {limit} processes"),
+                true,
+            )),
+            AlertEdge::None => {}
+        }
+    }
     out
 }
 
@@ -3903,6 +3958,8 @@ pub fn sentinel_signature(name: &str, detail: &str) -> &'static str {
         "load"
     } else if m("ram") || has("mem_pct") {
         "machine memory"
+    } else if d.contains(": ") && d.contains("processes above") {
+        "user procs"
     } else if m("visible processes") || has("process count") || has("visible processes") {
         "process count"
     } else if m("swap") || has("swap back") {

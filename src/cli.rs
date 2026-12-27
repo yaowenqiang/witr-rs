@@ -284,6 +284,9 @@ impl Cli {
         if self.alert_silence.is_empty() {
             self.alert_silence = cfg.alert_silence.clone();
         }
+        if self.alert_user_procs.is_empty() {
+            self.alert_user_procs = cfg.alert_user_procs.clone();
+        }
         if self.alert_new_proc.is_empty() {
             self.alert_new_proc = cfg.alert_new_proc.clone();
         }
@@ -1378,6 +1381,16 @@ pub struct Cli {
         )
     )]
     pub alert_port: Vec<String>,
+
+    #[arg(
+        long = "alert-user-procs",
+        value_name = "USER=N",
+        help = t(
+            "每用户进程数阈值，可重复：某用户的可见进程数连续 5 次采样（约 15s）超过 N 时告警——共享主机上的 fork 爆炸/失控 CI runner 点名到属主（机器总数没爆、某用户翻倍的场景只有按人看才见）。录制带 user 列——哨兵回放可判。TUI 和 --watch",
+            "Per-user process-count threshold, repeatable: alert when a user's visible process count exceeds N for 5 consecutive samples (~15s) — fork bombs and runaway CI runners named by owner on shared hosts (the machine total looks fine; only the per-user view doubles). Recordings carry the user column — the sentinel replay judges it. TUI and --watch"
+        )
+    )]
+    pub alert_user_procs: Vec<String>,
 
     #[arg(
         long = "alert-repeat",

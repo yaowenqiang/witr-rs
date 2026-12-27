@@ -93,6 +93,7 @@ pub struct Config {
     pub alert_deviation: Option<f64>,
     /// --record-max-mb: rotate --record / --events-log files past this size
     pub record_max_mb: Option<u64>,
+    pub alert_user_procs: Vec<String>,
     pub record_fds: Option<bool>,
     pub record_conns: Option<bool>,
     pub record_net: Option<bool>,
@@ -362,6 +363,7 @@ pub fn template() -> String {
     sec(&mut out, "副作用与运行参数", "side effects and run knobs");
     key(&mut out, "alert_repeat", "告警重复间隔秒", "alert repeat interval seconds");
     key(&mut out, "alert_silence", "维护窗口数组", "maintenance windows array");
+    key(&mut out, "alert_user_procs", "每用户进程数阈值数组（\"USER=N\"）", "per-user process-count thresholds array (\"USER=N\")");
     key(&mut out, "alert_new_proc", "基线外进程名单", "baseline process allowlist");
     key(&mut out, "alert_exec", "触发时执行的命令", "command run on fire");
     key(&mut out, "alert_webhook", "触发时 POST 的 URL", "URL POSTed on fire");
@@ -542,6 +544,12 @@ pub fn load() -> Config {
                     Some(list) => cfg.alert_new_proc = list,
                     None => warnings.push(format!(
                         "line {n}: alert_new_proc is not a string array, skipped"
+                    )),
+                },
+                "alert_user_procs" => match parse_string_array(value) {
+                    Some(list) => cfg.alert_user_procs = list,
+                    None => warnings.push(format!(
+                        "line {n}: alert_user_procs is not a string array, skipped"
                     )),
                 },
                 "watch" => match parse_string_array(value) {

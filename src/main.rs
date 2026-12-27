@@ -406,6 +406,10 @@ fn service_flag_args(cli: &Cli, pre: &Cli) -> Vec<String> {
         a.push("--alert-silence".into());
         a.push(s.clone());
     }
+    for s in &cli.alert_user_procs {
+        a.push("--alert-user-procs".into());
+        a.push(s.clone());
+    }
     for s in &cli.alert_new_proc {
         a.push("--alert-new-proc".into());
         a.push(s.clone());
@@ -3718,6 +3722,26 @@ fn watch_alert_picks(
 
 /// Parse one `--alert-port` value: `8080` (alert when a listener appears)
 /// or `!8080` (alert when a listener that was up disappears).
+/// One `--alert-user-procs` spec: "USER=N" → (user, limit). The live
+/// judge and the replay share the vocabulary.
+pub(crate) fn parse_user_procs_rules(raw: &[String]) -> Result<Vec<(String, u64)>, String> {
+    raw.iter()
+        .map(|r| {
+            let Some((user, n)) = r.rsplit_once('=') else {
+                return Err(r.clone());
+            };
+            let user = user.trim().to_string();
+            if user.is_empty() {
+                return Err(r.clone());
+            }
+            n.trim()
+                .parse::<u64>()
+                .map(|n| (user, n))
+                .map_err(|_| r.clone())
+        })
+        .collect()
+}
+
 fn parse_alert_port(raw: &str) -> Option<(u16, bool)> {
     let (negate, rest) = match raw.strip_prefix('!') {
         Some(rest) => (true, rest),
@@ -4582,6 +4606,22 @@ pub(crate) fn replay_process_check(
     let mut thr_seen = false;
     let mut conn_seen = false;
     let mut net_seen = false;
+    // the per-user process counts: the recording's user column folded
+    // per tick — the fork bomb the machine total hides, judged per owner
+    let user_rules = parse_user_procs_rules(&cli.alert_user_procs).unwrap_or_default();
+    let mut user_ticks: std::collections::BTreeMap<i64, std::collections::BTreeMap<String, usize>> =
+        Default::default();
+    let mut user_seen = false;
+    for s in samples {
+        if let Some(u) = &s.user {
+            *user_ticks
+                .entry(s.at)
+                .or_default()
+                .entry(u.clone())
+                .or_insert(0) += 1;
+            user_seen = true;
+        }
+    }
     for ((pid, name), ticks) in rows {
         let mut group = ticks;
         group.sort_by_key(|s| s.at);
@@ -4831,6 +4871,31 @@ pub(crate) fn replay_process_check(
             }
         }
     }
+    // the per-user threshold: one track per owner, the tick counts the
+    // identity loop folded above
+    for (user, limit) in &user_rules {
+        let mut track = EpisodeTrack::new(false);
+        for (at, users) in &user_ticks {
+            if let Some(count) = users.get(user) {
+                if let Some(e) =
+                    track.feed(*at, *count > *limit as usize, *count as f64, dt)
+                {
+                    out.push(ReplayEpisode {
+                        sentinel: "user procs".into(),
+                        identity: Some(user.clone()),
+                        ..e
+                    });
+                }
+            }
+        }
+        if let Some(e) = track.close(dt) {
+            out.push(ReplayEpisode {
+                sentinel: "user procs".into(),
+                identity: Some(user.clone()),
+                ..e
+            });
+        }
+    }
     out.sort_by_key(|e| e.start);
     let mut not_judgeable: Vec<&'static str> = Vec::new();
     // the io column needs at least one rate reading; the leak window
@@ -4863,6 +4928,10 @@ pub(crate) fn replay_process_check(
     }
     if cli.alert_net_per_proc.is_some() && !net_seen {
         not_judgeable.push("--alert-net-per-proc");
+    }
+    // the per-user threshold needs owner attributions in the file
+    if !cli.alert_user_procs.is_empty() && !user_seen {
+        not_judgeable.push("--alert-user-procs");
     }
     // the columns a record file never carries: the baseline file, the
     // edge watchers and the container scopes — armed means named, not
@@ -7012,6 +7081,16 @@ fn main() {
             std::process::exit(4);
         }
     };
+    // --alert-user-procs specs parse up front (bad USER=N exits 4 here,
+    // not mid-watch)
+    let alert_user_procs: Vec<(String, u64)> = match parse_user_procs_rules(&cli.alert_user_procs)
+    {
+        Ok(v) => v,
+        Err(bad) => {
+            eprintln!("--alert-user-procs {bad}: expected USER=N (e.g. www=40)");
+            std::process::exit(4);
+        }
+    };
     // --alert-silence specs parse up front (bad durations exit 4 here, not
     // a silent no-op later) — windows anchor at startup, like a
     // maintenance calendar
@@ -8202,12 +8281,13 @@ fn main() {
                 cli.alert_threads.is_some(),
                 cli.alert_conn.is_some(),
                 cli.alert_net_per_proc.is_some(),
+                !cli.alert_user_procs.is_empty(),
             ]
             .into_iter()
             .any(|a| a);
             if !any_machine_armed && !any_process_armed {
                 eprintln!(
-                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation judge the process rows; --alert-fd/--alert-threads/--alert-conn/--alert-net-per-proc judge recordings that carry the fd/thread/conn/net columns — record with --record-fds/--record-conns/--record-net); the other --alert-* sentinels have no column in a record file and can't replay"
+                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation/--alert-user-procs judge the process rows; --alert-fd/--alert-threads/--alert-conn/--alert-net-per-proc judge recordings that carry the fd/thread/conn/net columns — record with --record-fds/--record-conns/--record-net); the other --alert-* sentinels have no column in a record file and can't replay"
                 );
                 std::process::exit(4);
             }
@@ -10775,6 +10855,17 @@ fn main() {
                 // tick, hash only on an mtime move) and first-contact
                 // remotes (one ss sweep, paid only while armed — the
                 // net-per-proc precedent)
+                // the per-user process-count sentinel: the fork bomb
+                // the machine total hides, named by owner
+                if !alert_user_procs.is_empty() {
+                    picks.extend(history::user_procs_alerts(
+                        &procs,
+                        &alert_user_procs,
+                        &mut sys_alert,
+                        cli.alert_repeat,
+                        interval,
+                    ));
+                }
                 if cli.alert_exe_changed {
                     picks.extend(history::exe_change_picks(&procs, &mut sys_alert));
                 }
@@ -12153,6 +12244,94 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_events_by_day_markdown(&days);
         assert!(md.starts_with("| DAY | FIRES | RECOVERS |"), "{md}");
         assert!(md.contains("| 2025-12-19 | 0 | 0 |"), "{md}");
+    }
+
+    #[test]
+    fn user_procs_sentinel_judges_live_and_replays() {
+        // the live judge: five over-ticks fire one alert naming the
+        // owner; the under-ticks recover; another user stays quiet
+        let proc = |pid: i32, user: &str| crate::model::Process {
+            pid,
+            name: format!("p{pid}"),
+            user: Some(user.to_string()),
+            ..Default::default()
+        };
+        let mut state = history::SysAlertState::default();
+        let rules = vec![("www".to_string(), 2u64)];
+        let mut fires = Vec::new();
+        for _ in 0..5 {
+            let procs = vec![proc(1, "www"), proc(2, "www"), proc(3, "www"), proc(4, "root")];
+            fires.extend(history::user_procs_alerts(&procs, &rules, &mut state, None, 3));
+        }
+        assert_eq!(fires.len(), 1, "one latch, not five: {fires:?}");
+        assert!(fires[0].2.contains("user www: 3 processes above 2"), "{}", fires[0].2);
+        // recovery when the count drops back
+        let procs = vec![proc(1, "www"), proc(2, "root")];
+        let rec = history::user_procs_alerts(&procs, &rules, &mut state, None, 3);
+        assert_eq!(rec.len(), 1);
+        assert!(rec[0].3, "the recovery edge: {:?}", rec);
+        // the digest family classifies the detail
+        assert_eq!(
+            history::sentinel_signature("system", "user www: 3 processes above 2 for 15s"),
+            "user procs"
+        );
+
+        // the replay: the recording's user column folds per tick, the
+        // owner's count over the line fires; a file without
+        // attributions names the sentinel
+        let cli = |args: &[&str]| cli::Cli::parse_from(["witr"].iter().chain(args.iter()).copied());
+        let mut samples: Vec<ProcSample> = Vec::new();
+        for i in 0..6 {
+            samples.push(ProcSample {
+                user: Some("www".into()),
+                ..proc_fixture(1_766_000_000 + i * 10, 1, "p1", 2.0, 50.0, 0.0)
+            });
+            samples.push(ProcSample {
+                user: Some("www".into()),
+                ..proc_fixture(1_766_000_000 + i * 10, 2, "p2", 2.0, 50.0, 0.0)
+            });
+            samples.push(ProcSample {
+                user: Some("www".into()),
+                ..proc_fixture(1_766_000_000 + i * 10, 3, "p3", 2.0, 50.0, 0.0)
+            });
+        }
+        let c = cli(&["--agg", "x", "--check", "--alert-user-procs", "www=2"]);
+        let (episodes, nj) = replay_process_check(&samples, &c);
+        assert!(nj.is_empty(), "{nj:?}");
+        let user_eps: Vec<_> = episodes
+            .iter()
+            .filter(|e| e.sentinel == "user procs")
+            .collect();
+        assert_eq!(user_eps.len(), 1, "{episodes:?}");
+        assert_eq!(user_eps[0].identity.as_deref(), Some("www"));
+        assert_eq!(user_eps[0].ticks, 6);
+        assert_eq!(user_eps[0].fire, Some(1_766_000_040));
+
+        // a recording without owner attributions names the sentinel
+        let plain: Vec<ProcSample> = (0..6)
+            .map(|i| ProcSample {
+                user: None,
+                ..proc_fixture(1_766_000_000 + i * 10, 9, "anon", 2.0, 50.0, 0.0)
+            })
+            .collect();
+        let (episodes, nj) = replay_process_check(&plain, &c);
+        assert!(episodes.is_empty());
+        assert_eq!(nj, ["--alert-user-procs"], "{nj:?}");
+
+        // the counts render plain
+        let p = render::Painter::new(false);
+        let eps = [ReplayEpisode {
+            sentinel: "user procs".into(),
+            start: 1_766_000_000,
+            fire: Some(1_766_000_040),
+            end: 1_766_000_050,
+            ticks: 6,
+            peak: 3.0,
+            identity: Some("www".into()),
+        }];
+        let text = render::render_replay_check(&eps, &p, None);
+        assert!(text.contains("⚠ user procs · www"), "{text}");
+        assert!(text.contains("peak 3"), "{text}");
     }
 
     #[test]
