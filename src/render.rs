@@ -1420,6 +1420,59 @@ pub fn render_replay_check(
 
 /// The `--agg --sys` board: one row per metric, mean/peak/integral —
 /// "what did this machine's hour look like" in one screen.
+/// The `--agg --schema` board's payload: what a recording carries and
+/// what it can judge, computed by the caller from the parsed samples.
+pub struct SchemaBoard {
+    pub source: String,
+    pub window_from: i64,
+    pub window_to: i64,
+    pub process_samples: usize,
+    pub machine_samples: usize,
+    pub identities: usize,
+    pub tick_secs: f64,
+    pub columns: Vec<(String, usize)>,
+    pub judgeable: Vec<&'static str>,
+    pub missing: Vec<String>,
+}
+
+/// The recording's self-description board — the one you read before
+/// asking a recording anything else: what landed in the file, which
+/// sentinels the columns can judge, which are missing and how to record
+/// them next time.
+pub fn render_schema_board(b: &SchemaBoard, p: &Painter) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        p.dim(&format!(
+            "recording schema · {} · {} process sample(s) · {} machine sample(s)",
+            b.source, b.process_samples, b.machine_samples
+        ))
+    );
+    let _ = writeln!(
+        out,
+        "window {} → {} · tick ≈{:.0}s · {} identity(ies)",
+        fmt_time(b.window_from),
+        fmt_time(b.window_to),
+        b.tick_secs,
+        b.identities,
+    );
+    let _ = writeln!(out, "{}", p.dim("COLUMNS"));
+    for (name, count) in &b.columns {
+        let note = if *count == 0 { "  (none)" } else { "" };
+        let _ = writeln!(out, "  {:<12} {:>6}{}", p.bold(name), count, note);
+    }
+    let _ = writeln!(out, "{}", p.dim("REPLAYABLE HERE"));
+    let _ = writeln!(out, "  {}", b.judgeable.join("  "));
+    if !b.missing.is_empty() {
+        let _ = writeln!(out, "{}", p.dim("MISSING — WHAT TO RECORD NEXT TIME"));
+        for m in &b.missing {
+            let _ = writeln!(out, "  {m}");
+        }
+    }
+    out
+}
+
 pub fn render_machine_window(
     w: &crate::MachineWindow,
     p: &Painter,

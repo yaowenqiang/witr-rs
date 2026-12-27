@@ -7384,6 +7384,10 @@ fn main() {
         eprintln!("--by-day reshapes an --events-digest board; add --events-digest FILE");
         std::process::exit(4);
     }
+    if cli.schema && cli.agg.is_none() {
+        eprintln!("--schema describes an --agg recording; add --agg FILE");
+        std::process::exit(4);
+    }
     if cli.compare.is_some() && cli.agg.is_none() && cli.events_digest.is_empty() {
         eprintln!(
             "--compare contrasts two recordings (--agg FILE) or two alert windows (--events-digest FILE); give the this-window file first"
@@ -8083,6 +8087,7 @@ fn main() {
         let boards = [
             (cli.by_user && cli.compare.is_none(), "--by-user"),
             (cli.check, "--check"),
+            (cli.schema, "--schema"),
             (cli.sys && !machine_compare, "--sys"),
             (cli.compare.is_some() && !machine_compare, "--compare FILE"),
             (machine_compare, "--sys --compare FILE"),
@@ -8264,6 +8269,170 @@ fn main() {
                 );
             }
             std::process::exit(if episodes.is_empty() { 0 } else { 1 });
+        }
+        // --agg --schema: the recording's self-description — what the
+        // file carries and what it can judge, the board you read before
+        // asking a recording anything else
+        if cli.schema {
+            let sys_points = parse_record_system(&text).unwrap_or_default();
+            let mut proc_samples = parse_record_processes(&text);
+            // --since slices the schema like every other board — the
+            // description covers the requested window, not the file
+            slice_window(&mut proc_samples, cutoff, |s| s.at);
+            let identities: std::collections::BTreeSet<(Pid, String)> = proc_samples
+                .iter()
+                .map(|s| (s.pid, s.name.clone()))
+                .collect();
+            let mut sys_points = sys_points;
+            slice_window(&mut sys_points, cutoff, |p| p.at);
+            let dt = record_median_dt(&proc_samples);
+            let col = |pick: fn(&ProcSample) -> bool| {
+                proc_samples.iter().filter(|s| pick(s)).count()
+            };
+            let columns = [
+                ("cpu", col(|s| s.cpu.is_some())),
+                ("rss", col(|s| s.rss_mb.is_some())),
+                ("io rates", col(|s| s.io_bps.is_some())),
+                ("fd counts", col(|s| s.fd.is_some())),
+                ("threads", col(|s| s.threads.is_some())),
+                ("conn counts", col(|s| s.conn.is_some())),
+                ("tcp rates", col(|s| s.net_bps.is_some())),
+            ];
+            let window_from = proc_samples
+                .iter()
+                .map(|s| s.at)
+                .chain(sys_points.iter().map(|p| p.at))
+                .min()
+                .unwrap_or(0);
+            let window_to = proc_samples
+                .iter()
+                .map(|s| s.at)
+                .chain(sys_points.iter().map(|p| p.at))
+                .max()
+                .unwrap_or(0);
+            // the replayable set, derived from what actually landed in
+            // the file: machine sentinels ride _system rows, process
+            // sentinels ride their columns
+            let mut judgeable: Vec<&str> = Vec::new();
+            let mut missing: Vec<String> = Vec::new();
+            if !sys_points.is_empty() {
+                judgeable.extend([
+                    "load", "mem-pct", "count", "zombies", "dstates", "failed-units",
+                ]);
+                if sys_points.iter().any(|p| p.net_bps.is_some()) {
+                    judgeable.push("net");
+                } else {
+                    missing.push("net (no machine net rates recorded)".into());
+                }
+                if sys_points.iter().any(|p| p.mem_eta_hours.is_some()) {
+                    judgeable.push("mem-eta");
+                } else {
+                    missing.push("mem-eta (no trend the gate trusted yet)".into());
+                }
+            } else {
+                missing.push("every machine sentinel (no _system rows)".into());
+            }
+            let (has_cpu, has_rss, has_io) = (
+                proc_samples.iter().any(|s| s.cpu.is_some()),
+                proc_samples.iter().any(|s| s.rss_mb.is_some()),
+                proc_samples.iter().any(|s| s.io_bps.is_some()),
+            );
+            let (has_fd, has_thr, has_conn, has_net) = (
+                proc_samples.iter().any(|s| s.fd.is_some()),
+                proc_samples.iter().any(|s| s.threads.is_some()),
+                proc_samples.iter().any(|s| s.conn.is_some()),
+                proc_samples.iter().any(|s| s.net_bps.is_some()),
+            );
+            for (sentinel, ok, note) in [
+                ("cpu", has_cpu, "cpu readings"),
+                ("mem", has_rss, "rss readings"),
+                ("io", has_io, "io rates"),
+                ("leak", has_rss, "rss readings"),
+                ("deviation", has_cpu, "cpu readings"),
+                ("threads", has_thr, "threads (record is enough)"),
+                ("thr-leak", has_thr, "threads (record is enough)"),
+                ("fds", has_fd, "fd counts (record with --record-fds)"),
+                ("fd-leak", has_fd, "fd counts (record with --record-fds)"),
+                ("conns", has_conn, "conn counts (record with --record-conns)"),
+                ("net-per-proc", has_net, "tcp rates (record with --record-net)"),
+            ] {
+                if ok {
+                    judgeable.push(sentinel);
+                } else {
+                    missing.push(format!("{sentinel} ({note})"));
+                }
+            }
+            let painter = render::Painter::new(!no_color && std::io::stdout().is_terminal());
+            if cli.json {
+                let doc = serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "generated_at": util::now_unix(),
+                    "source": agg_paths,
+                    "window": {"from": window_from, "to": window_to},
+                    "process_samples": proc_samples.len(),
+                    "machine_samples": sys_points.len(),
+                    "identities": identities.len(),
+                    "tick_secs": dt,
+                    "columns": columns.iter().map(|(n, c)| serde_json::json!({"column": n, "readings": c})).collect::<Vec<_>>(),
+                    "judgeable": judgeable,
+                    "missing": missing,
+                });
+                write_out(&serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()));
+            } else if cli.csv {
+                let mut out = String::from("key,value\n");
+                let mut row = |k: &str, v: String| out.push_str(&format!("{k},{v}\n"));
+                row("source", agg_paths.join(" + "));
+                row("window_from", window_from.to_string());
+                row("window_to", window_to.to_string());
+                row("process_samples", proc_samples.len().to_string());
+                row("machine_samples", sys_points.len().to_string());
+                row("identities", identities.len().to_string());
+                row("tick_secs", format!("{dt:.1}"));
+                for (n, c) in columns {
+                    row(&format!("column {}", n), c.to_string());
+                }
+                row("judgeable", judgeable.join(" "));
+                row("missing", missing.join(" | "));
+                write_out(&out);
+            } else if cli.markdown {
+                let mut out = String::from("| KEY | VALUE |\n|---|---|\n");
+                let mut row = |k: &str, v: &str| out.push_str(&format!("| {k} | {v} |\n"));
+                row("source", &agg_paths.join(" + "));
+                row(
+                    "window",
+                    &format!("{} → {}", util::fmt_time(window_from), util::fmt_time(window_to)),
+                );
+                row("process proc_samples", &proc_samples.len().to_string());
+                row("machine proc_samples", &sys_points.len().to_string());
+                row("identities", &identities.len().to_string());
+                row("tick spacing", &format!("≈{dt:.0}s"));
+                for (n, c) in columns {
+                    row(&format!("column {n}"), &c.to_string());
+                }
+                row("judgeable", &judgeable.join(", "));
+                row("missing", &missing.join("; "));
+                write_out(&out);
+            } else {
+                write_out(&render::render_schema_board(
+                    &render::SchemaBoard {
+                        source: agg_paths.join(" + "),
+                        window_from,
+                        window_to,
+                        process_samples: proc_samples.len(),
+                        machine_samples: sys_points.len(),
+                        identities: identities.len(),
+                        tick_secs: dt,
+                        columns: columns
+                            .iter()
+                            .map(|(n, c)| (n.to_string(), *c))
+                            .collect(),
+                        judgeable,
+                        missing,
+                    },
+                    &painter,
+                ));
+            }
+            std::process::exit(0);
         }
         // --agg --sys: the machine window profile — the _system rows
         // folded to mean/peak/integral, "what did this hour look like"
@@ -11975,6 +12144,54 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_events_by_day_markdown(&days);
         assert!(md.starts_with("| DAY | FIRES | RECOVERS |"), "{md}");
         assert!(md.contains("| 2025-12-19 | 0 | 0 |"), "{md}");
+    }
+
+    #[test]
+    fn schema_board_describes_columns_and_derives_judgeable() {
+        // a full-column recording: every process sentinel judgeable; a
+        // column-less one names the recording flags instead
+        let full = "\
+timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,fd_count,threads,conn_count,net_bps
+1700000000,7,root,worker,2.0,50,0,0,,1.0,40.0,82,0,0,0,,,412,34,9,2097152
+1700000000,_system,-,system,1.0,4096,,,,1.0,40.0,82,1024,0,0,0,,,,
+";
+        let pts = parse_record_system(full).unwrap();
+        let ps = parse_record_processes(full);
+        assert!(ps.iter().any(|s| s.fd.is_some()));
+        assert!(ps.iter().any(|s| s.conn.is_some()));
+        assert_eq!(ps.len(), 1);
+        assert_eq!(pts.len(), 1);
+        assert!(pts[0].net_bps.is_some());
+        assert_eq!(pts[0].mem_eta_hours, None);
+
+        // the board renders the tallies, the judgeable line and the
+        // missing section
+        let p = render::Painter::new(false);
+        let board = render::SchemaBoard {
+            source: "day.csv".into(),
+            window_from: 1_700_000_000,
+            window_to: 1_700_000_100,
+            process_samples: ps.len(),
+            machine_samples: pts.len(),
+            identities: 1,
+            tick_secs: 10.0,
+            columns: vec![
+                ("cpu".into(), ps.len()),
+                ("rss".into(), ps.len()),
+                ("fd counts".into(), 0),
+                ("conn counts".into(), 0),
+            ],
+            judgeable: vec!["load", "cpu", "mem"],
+            missing: vec!["fds (fd counts (record with --record-fds))".into()],
+        };
+        let text = render::render_schema_board(&board, &p);
+        assert!(text.starts_with("recording schema · day.csv · 1 process sample(s) · 1 machine sample(s)"), "{text}");
+        assert!(text.contains("COLUMNS"), "{text}");
+        assert!(text.contains("fd counts"), "{text}");
+        assert!(text.contains("REPLAYABLE HERE"), "{text}");
+        assert!(text.contains("load  cpu  mem"), "{text}");
+        assert!(text.contains("MISSING"), "{text}");
+        assert!(text.contains("--record-fds"), "{text}");
     }
 
     #[test]

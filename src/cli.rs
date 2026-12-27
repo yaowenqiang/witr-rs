@@ -672,6 +672,15 @@ pub struct Cli {
     pub services: bool,
 
     #[arg(
+        long = "schema",
+        help = t(
+            "搭配 --agg：换一块板——录制的自描述（这份文件带什么、能判什么）：来源与样本/拍数、窗口起止与采样间距、身份数、逐列读数计数（cpu/rss/io/fd/threads/conn/net 与机器行）、可回放哨兵清单（按列在场推得）、缺列哨兵点名采集旗标、结构性不可回放清单——拿到一份录制先看它是什么再问它问题；其余 agg 板旗标组合按名拒绝",
+            "Pairs with --agg: a different board — the recording's self-description (what this file carries, what it can judge): source and sample/tick counts, window bounds and tick spacing, identity count, per-column reading tallies (cpu/rss/io/fd/threads/conn/net and the machine rows), the replayable-sentinel list (derived from column presence), the missing columns named with their recording flags, and the structurally-never list — look at what a recording IS before asking it questions; other agg-board flags refuse by name"
+        )
+    )]
+    pub schema: bool,
+
+    #[arg(
         long = "sys",
         help = t(
             "整机仪表盘：CPU 占用（含每核）、内存/swap、load average、磁盘挂载点用量、网卡速率、温度与 PSI 压力（平台支持时）——系统资源页（y）的 CLI 孪生。属于无目标操作；--json / --csv / --markdown 一次性输出，--watch 常驻刷新",
