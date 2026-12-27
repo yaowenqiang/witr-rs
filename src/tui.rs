@@ -438,6 +438,9 @@ struct TuiApp {
     alert_exe_changed: bool,
     /// --alert-user-procs: USER=N rules, parsed
     alert_user_procs: Vec<(String, u64)>,
+    /// --alert-user-cpu / --alert-user-mem: USER=N rules, parsed
+    alert_user_cpu: Vec<(String, u64)>,
+    alert_user_mem: Vec<(String, u64)>,
     alert_new_remote: bool,
     /// --state-file: the sentinel state's restart-surviving slice, loaded
     /// on start and written on exit
@@ -729,6 +732,9 @@ pub struct Seed {
     pub alert_exe_changed: bool,
     /// --alert-user-procs: USER=N rules, parsed
     pub alert_user_procs: Vec<(String, u64)>,
+    /// --alert-user-cpu / --alert-user-mem: USER=N rules, parsed
+    pub alert_user_cpu: Vec<(String, u64)>,
+    pub alert_user_mem: Vec<(String, u64)>,
     pub alert_new_remote: bool,
     /// --state-file: the sentinel state's restart-surviving slice, loaded
     /// on start and written on exit (interactive sessions benefit from
@@ -848,6 +854,8 @@ impl Clone for Seed {
             alert_deleted_gb: self.alert_deleted_gb,
             alert_exe_changed: self.alert_exe_changed,
             alert_user_procs: self.alert_user_procs.clone(),
+            alert_user_cpu: self.alert_user_cpu.clone(),
+            alert_user_mem: self.alert_user_mem.clone(),
             alert_new_remote: self.alert_new_remote,
             exit_state_slot: self.exit_state_slot.clone(),
             alert_leak: self.alert_leak,
@@ -968,6 +976,10 @@ impl Seed {
         self.alert_exe_changed = cli.alert_exe_changed;
         self.alert_user_procs = crate::parse_user_procs_rules(&cli.alert_user_procs)
             .unwrap_or_default();
+        self.alert_user_cpu =
+            crate::parse_user_procs_rules(&cli.alert_user_cpu).unwrap_or_default();
+        self.alert_user_mem =
+            crate::parse_user_procs_rules(&cli.alert_user_mem).unwrap_or_default();
         self.alert_new_remote = cli.alert_new_remote;
         self.alert_leak = cli.alert_leak;
         self.alert_fd_leak = cli.alert_fd_leak;
@@ -1136,6 +1148,8 @@ impl TuiApp {
             alert_deleted_gb: seed.alert_deleted_gb,
             alert_exe_changed: seed.alert_exe_changed,
             alert_user_procs: seed.alert_user_procs.clone(),
+            alert_user_cpu: seed.alert_user_cpu.clone(),
+            alert_user_mem: seed.alert_user_mem.clone(),
             alert_new_remote: seed.alert_new_remote,
             alert_leak: seed.alert_leak,
             alert_fd_leak: seed.alert_fd_leak,
@@ -1893,9 +1907,38 @@ impl TuiApp {
                 // named by owner
                 if !self.alert_user_procs.is_empty() {
                     picks.extend(
-                        crate::history::user_procs_alerts(
-                            &self.procs,
+                        crate::history::user_threshold_alerts(
+                            &crate::history::user_proc_counts(&self.procs),
                             &self.alert_user_procs,
+                            crate::history::UserMetric::Procs,
+                            &mut self.sys_alert,
+                            self.alert_repeat,
+                            self.refresh.max(Duration::from_secs(1)).as_secs(),
+                        )
+                        .into_iter()
+                        .map(|(_, name, d, rec)| (0, name, d, rec)),
+                    );
+                }
+                if !self.alert_user_cpu.is_empty() {
+                    picks.extend(
+                        crate::history::user_threshold_alerts(
+                            &crate::history::user_cpu_sums(&self.procs, &self.hist),
+                            &self.alert_user_cpu,
+                            crate::history::UserMetric::CpuPercent,
+                            &mut self.sys_alert,
+                            self.alert_repeat,
+                            self.refresh.max(Duration::from_secs(1)).as_secs(),
+                        )
+                        .into_iter()
+                        .map(|(_, name, d, rec)| (0, name, d, rec)),
+                    );
+                }
+                if !self.alert_user_mem.is_empty() {
+                    picks.extend(
+                        crate::history::user_threshold_alerts(
+                            &crate::history::user_mem_sums(&self.procs),
+                            &self.alert_user_mem,
+                            crate::history::UserMetric::MemMb,
                             &mut self.sys_alert,
                             self.alert_repeat,
                             self.refresh.max(Duration::from_secs(1)).as_secs(),
@@ -11721,6 +11764,8 @@ mod tests {
                 alert_timers_stale: None,
                 alert_exe_changed: false,
                 alert_user_procs: Vec::new(),
+                alert_user_cpu: Vec::new(),
+                alert_user_mem: Vec::new(),
                 alert_new_remote: false,
                 state_file: None,
                 exit_state_slot: None,

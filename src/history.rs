@@ -538,9 +538,10 @@ pub struct SysAlertState {
     /// three siblings (mem/fd/threads) judge independently. Process exits
     /// drop the entry; a returning process re-arms from zero.
     pub leak_seen: std::collections::HashMap<(u8, Pid), (u32, bool, u32)>,
-    /// The per-user process-count sentinel's latches: user → (streak,
-    /// firing, fired-secs) — the leak trio's shape, keyed by owner.
-    pub user_procs_seen: std::collections::HashMap<String, (u32, bool, u32)>,
+    /// The per-user sentinel trio's latches: (metric kind, user) →
+    /// (streak, firing, fired-secs) — the leak trio's shape, keyed by
+    /// owner and metric.
+    pub user_procs_seen: std::collections::HashMap<(u8, String), (u32, bool, u32)>,
     /// The exe-change sentinel's baseline: exe path → (mtime secs, sha256).
     /// A path whose mtime moved re-hashes; a different hash is the
     /// replacement signal. Paths no longer running are dropped per tick.
@@ -1183,32 +1184,74 @@ pub fn leak_alert_picks(
     out
 }
 
-/// The per-user process-count sentinel's tick: count each owner's
-/// visible processes, run the shared "5 samples + latch" edge over the
-/// armed users' counts, and name the owner. The machine count sentinel
-/// answers "the box has too many processes"; this one answers "whose
-/// fault" — the fork bomb the machine total hides.
-pub fn user_procs_alerts(
-    procs: &[crate::model::Process],
+/// Which per-user aggregate a threshold judges — the trio: visible
+/// process count, CPU% sum, resident-MB sum.
+#[derive(Clone, Copy, PartialEq)]
+pub enum UserMetric {
+    Procs,
+    CpuPercent,
+    MemMb,
+}
+
+impl UserMetric {
+    /// The latch key distinguishing the trio's independent states.
+    fn key(self) -> u8 {
+        match self {
+            UserMetric::Procs => 0,
+            UserMetric::CpuPercent => 1,
+            UserMetric::MemMb => 2,
+        }
+    }
+
+    /// The value as the detail phrases it ("3", "250%", "3.2G").
+    fn phrase(self, v: f64) -> String {
+        match self {
+            UserMetric::Procs => format!("{v:.0}"),
+            UserMetric::CpuPercent => format!("{v:.0}%"),
+            UserMetric::MemMb => crate::util::fmt_bytes((v * 1024.0 * 1024.0) as u64),
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            UserMetric::Procs => "processes",
+            UserMetric::CpuPercent => "cpu",
+            UserMetric::MemMb => "memory",
+        }
+    }
+}
+
+/// The per-user threshold trio's tick: `values` are this tick's
+/// per-user aggregates (count / cpu% sum / resident-MB sum — computed
+/// by the caller, which owns the process table and the history), the
+/// armed rules run the shared "5 samples + latch" edge, the owner is
+/// named. The machine count/cpu sentinels answer "the box has too
+/// much"; these answer "whose fault" — the fork bomb, the CPU hog, the
+/// footprint the machine totals hide.
+pub fn user_threshold_alerts(
+    values: &[(String, f64)],
     rules: &[(String, u64)],
+    metric: UserMetric,
     state: &mut SysAlertState,
     repeat_secs: Option<u64>,
     interval_secs: u64,
 ) -> Vec<(crate::model::Pid, String, String, bool)> {
     let mut out = Vec::new();
     for (user, limit) in rules {
-        let count = procs
+        let value = values
             .iter()
-            .filter(|p| p.user.as_deref() == Some(user.as_str()))
-            .count();
+            .find(|(u, _)| u == user)
+            .map(|(_, v)| *v)
+            .unwrap_or(0.0);
+        let over = value > *limit as f64;
         let seen = state
             .user_procs_seen
-            .entry(user.clone())
+            .entry((metric.key(), user.clone()))
             .or_default();
         let edge = alert_cycle_repeat(
             &mut seen.0,
             &mut seen.1,
-            count > *limit as usize,
+            over,
             &mut seen.2,
             repeat_secs,
             interval_secs,
@@ -1218,7 +1261,9 @@ pub fn user_procs_alerts(
                 0,
                 "system".to_string(),
                 format!(
-                    "user {user}: {count} processes above {limit} for {}s",
+                    "user {user}: {} {} above {limit} for {}s",
+                    metric.phrase(value),
+                    metric.noun(),
                     ALERT_CYCLES as u64 * interval_secs.max(1)
                 ),
                 false,
@@ -1226,13 +1271,51 @@ pub fn user_procs_alerts(
             AlertEdge::Recover => out.push((
                 0,
                 "system".to_string(),
-                format!("user {user} back under {limit} processes"),
+                format!("user {user} back under {limit} {}", metric.noun()),
                 true,
             )),
             AlertEdge::None => {}
         }
     }
     out
+}
+
+/// The per-user visible-process-count aggregate: one entry per owner
+/// with at least one visible process this tick.
+pub fn user_proc_counts(procs: &[crate::model::Process]) -> Vec<(String, f64)> {
+    let mut counts: std::collections::BTreeMap<String, f64> = Default::default();
+    for p in procs {
+        if let Some(u) = &p.user {
+            *counts.entry(u.clone()).or_insert(0.0) += 1.0;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+/// The per-user CPU% sum over the tick's instantaneous readings.
+pub fn user_cpu_sums(
+    procs: &[crate::model::Process],
+    hist: &History,
+) -> Vec<(String, f64)> {
+    let mut sums: std::collections::BTreeMap<String, f64> = Default::default();
+    for p in procs {
+        if let Some(u) = &p.user {
+            let cpu = hist.cpu_now.get(&p.pid).copied().unwrap_or(0.0);
+            *sums.entry(u.clone()).or_insert(0.0) += cpu;
+        }
+    }
+    sums.into_iter().collect()
+}
+
+/// The per-user resident-MB sum over the tick's table.
+pub fn user_mem_sums(procs: &[crate::model::Process]) -> Vec<(String, f64)> {
+    let mut sums: std::collections::BTreeMap<String, f64> = Default::default();
+    for p in procs {
+        if let (Some(u), Some(kb)) = (&p.user, p.mem_kb) {
+            *sums.entry(u.clone()).or_insert(0.0) += kb as f64 / 1024.0;
+        }
+    }
+    sums.into_iter().collect()
 }
 
 /// The --alert-exe-changed sentinel's tick: the replacement signal. Each
@@ -3960,6 +4043,10 @@ pub fn sentinel_signature(name: &str, detail: &str) -> &'static str {
         "machine memory"
     } else if d.contains(": ") && d.contains("processes above") {
         "user procs"
+    } else if d.contains(": ") && d.contains("cpu above") {
+        "user cpu"
+    } else if d.contains(": ") && d.contains("memory above") {
+        "user memory"
     } else if m("visible processes") || has("process count") || has("visible processes") {
         "process count"
     } else if m("swap") || has("swap back") {

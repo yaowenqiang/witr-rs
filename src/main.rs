@@ -410,6 +410,14 @@ fn service_flag_args(cli: &Cli, pre: &Cli) -> Vec<String> {
         a.push("--alert-user-procs".into());
         a.push(s.clone());
     }
+    for s in &cli.alert_user_cpu {
+        a.push("--alert-user-cpu".into());
+        a.push(s.clone());
+    }
+    for s in &cli.alert_user_mem {
+        a.push("--alert-user-mem".into());
+        a.push(s.clone());
+    }
     for s in &cli.alert_new_proc {
         a.push("--alert-new-proc".into());
         a.push(s.clone());
@@ -4609,7 +4617,13 @@ pub(crate) fn replay_process_check(
     // the per-user process counts: the recording's user column folded
     // per tick — the fork bomb the machine total hides, judged per owner
     let user_rules = parse_user_procs_rules(&cli.alert_user_procs).unwrap_or_default();
+    let user_cpu_rules = parse_user_procs_rules(&cli.alert_user_cpu).unwrap_or_default();
+    let user_mem_rules = parse_user_procs_rules(&cli.alert_user_mem).unwrap_or_default();
     let mut user_ticks: std::collections::BTreeMap<i64, std::collections::BTreeMap<String, usize>> =
+        Default::default();
+    let mut user_cpu_ticks: std::collections::BTreeMap<i64, std::collections::BTreeMap<String, f64>> =
+        Default::default();
+    let mut user_mem_ticks: std::collections::BTreeMap<i64, std::collections::BTreeMap<String, f64>> =
         Default::default();
     let mut user_seen = false;
     for s in samples {
@@ -4619,6 +4633,12 @@ pub(crate) fn replay_process_check(
                 .or_default()
                 .entry(u.clone())
                 .or_insert(0) += 1;
+            if let Some(c) = s.cpu {
+                *user_cpu_ticks.entry(s.at).or_default().entry(u.clone()).or_insert(0.0) += c;
+            }
+            if let Some(r) = s.rss_mb {
+                *user_mem_ticks.entry(s.at).or_default().entry(u.clone()).or_insert(0.0) += r;
+            }
             user_seen = true;
         }
     }
@@ -4896,6 +4916,44 @@ pub(crate) fn replay_process_check(
             });
         }
     }
+    // the cpu/memory siblings: per-tick sums over the owner's rows, the
+    // same threshold shape
+    let user_metric_eps = |rules: &[(String, u64)],
+                           ticks: &std::collections::BTreeMap<
+        i64,
+        std::collections::BTreeMap<String, f64>,
+    >,
+                           sentinel: &'static str,
+                           out: &mut Vec<ReplayEpisode>| {
+        for (user, limit) in rules {
+            let mut track = EpisodeTrack::new(false);
+            for (at, users) in ticks {
+                if let Some(v) = users.get(user) {
+                    if let Some(e) = track.feed(*at, *v > *limit as f64, *v, dt) {
+                        out.push(ReplayEpisode {
+                            sentinel: sentinel.into(),
+                            identity: Some(user.clone()),
+                            ..e
+                        });
+                    }
+                }
+            }
+            if let Some(e) = track.close(dt) {
+                out.push(ReplayEpisode {
+                    sentinel: sentinel.into(),
+                    identity: Some(user.clone()),
+                    ..e
+                });
+            }
+        }
+    };
+    user_metric_eps(
+        &user_cpu_rules,
+        &user_cpu_ticks,
+        "user cpu",
+        &mut out,
+    );
+    user_metric_eps(&user_mem_rules, &user_mem_ticks, "user memory", &mut out);
     out.sort_by_key(|e| e.start);
     let mut not_judgeable: Vec<&'static str> = Vec::new();
     // the io column needs at least one rate reading; the leak window
@@ -4929,9 +4987,16 @@ pub(crate) fn replay_process_check(
     if cli.alert_net_per_proc.is_some() && !net_seen {
         not_judgeable.push("--alert-net-per-proc");
     }
-    // the per-user threshold needs owner attributions in the file
+    // the per-user thresholds need owner attributions in the file
     if !cli.alert_user_procs.is_empty() && !user_seen {
         not_judgeable.push("--alert-user-procs");
+    }
+    if !cli.alert_user_cpu.is_empty() && (!user_seen || samples.iter().all(|s| s.cpu.is_none())) {
+        not_judgeable.push("--alert-user-cpu");
+    }
+    if !cli.alert_user_mem.is_empty() && (!user_seen || samples.iter().all(|s| s.rss_mb.is_none()))
+    {
+        not_judgeable.push("--alert-user-mem");
     }
     // the columns a record file never carries: the baseline file, the
     // edge watchers and the container scopes — armed means named, not
@@ -7091,6 +7156,20 @@ fn main() {
             std::process::exit(4);
         }
     };
+    let alert_user_cpu: Vec<(String, u64)> = match parse_user_procs_rules(&cli.alert_user_cpu) {
+        Ok(v) => v,
+        Err(bad) => {
+            eprintln!("--alert-user-cpu {bad}: expected USER=N (e.g. www=200)");
+            std::process::exit(4);
+        }
+    };
+    let alert_user_mem: Vec<(String, u64)> = match parse_user_procs_rules(&cli.alert_user_mem) {
+        Ok(v) => v,
+        Err(bad) => {
+            eprintln!("--alert-user-mem {bad}: expected USER=N (e.g. www=2048)");
+            std::process::exit(4);
+        }
+    };
     // --alert-silence specs parse up front (bad durations exit 4 here, not
     // a silent no-op later) — windows anchor at startup, like a
     // maintenance calendar
@@ -8282,12 +8361,14 @@ fn main() {
                 cli.alert_conn.is_some(),
                 cli.alert_net_per_proc.is_some(),
                 !cli.alert_user_procs.is_empty(),
+                !cli.alert_user_cpu.is_empty(),
+                !cli.alert_user_mem.is_empty(),
             ]
             .into_iter()
             .any(|a| a);
             if !any_machine_armed && !any_process_armed {
                 eprintln!(
-                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation/--alert-user-procs judge the process rows; --alert-fd/--alert-threads/--alert-conn/--alert-net-per-proc judge recordings that carry the fd/thread/conn/net columns — record with --record-fds/--record-conns/--record-net); the other --alert-* sentinels have no column in a record file and can't replay"
+                    "--agg --check replays the machine sentinels (--alert-load/--alert-mem-pct/--alert-count/--alert-net/--alert-zombies/--alert-dstate/--alert-failed-units/--alert-mem-eta judge the _system rows) and the per-process thresholds a recording carries (--alert-cpu/--alert-mem/--alert-io/--alert-leak/--alert-fd-leak/--alert-thr-leak/--alert-deviation/--alert-user-procs/--alert-user-cpu/--alert-user-mem judge the process rows; --alert-fd/--alert-threads/--alert-conn/--alert-net-per-proc judge recordings that carry the fd/thread/conn/net columns — record with --record-fds/--record-conns/--record-net); the other --alert-* sentinels have no column in a record file and can't replay"
                 );
                 std::process::exit(4);
             }
@@ -10858,9 +10939,30 @@ fn main() {
                 // the per-user process-count sentinel: the fork bomb
                 // the machine total hides, named by owner
                 if !alert_user_procs.is_empty() {
-                    picks.extend(history::user_procs_alerts(
-                        &procs,
+                    picks.extend(history::user_threshold_alerts(
+                        &history::user_proc_counts(&procs),
                         &alert_user_procs,
+                        history::UserMetric::Procs,
+                        &mut sys_alert,
+                        cli.alert_repeat,
+                        interval,
+                    ));
+                }
+                if !alert_user_cpu.is_empty() {
+                    picks.extend(history::user_threshold_alerts(
+                        &history::user_cpu_sums(&procs, &hist),
+                        &alert_user_cpu,
+                        history::UserMetric::CpuPercent,
+                        &mut sys_alert,
+                        cli.alert_repeat,
+                        interval,
+                    ));
+                }
+                if !alert_user_mem.is_empty() {
+                    picks.extend(history::user_threshold_alerts(
+                        &history::user_mem_sums(&procs),
+                        &alert_user_mem,
+                        history::UserMetric::MemMb,
                         &mut sys_alert,
                         cli.alert_repeat,
                         interval,
@@ -12261,13 +12363,27 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let mut fires = Vec::new();
         for _ in 0..5 {
             let procs = vec![proc(1, "www"), proc(2, "www"), proc(3, "www"), proc(4, "root")];
-            fires.extend(history::user_procs_alerts(&procs, &rules, &mut state, None, 3));
+            fires.extend(history::user_threshold_alerts(
+                &history::user_proc_counts(&procs),
+                &rules,
+                history::UserMetric::Procs,
+                &mut state,
+                None,
+                3,
+            ));
         }
         assert_eq!(fires.len(), 1, "one latch, not five: {fires:?}");
         assert!(fires[0].2.contains("user www: 3 processes above 2"), "{}", fires[0].2);
         // recovery when the count drops back
         let procs = vec![proc(1, "www"), proc(2, "root")];
-        let rec = history::user_procs_alerts(&procs, &rules, &mut state, None, 3);
+        let rec = history::user_threshold_alerts(
+            &history::user_proc_counts(&procs),
+            &rules,
+            history::UserMetric::Procs,
+            &mut state,
+            None,
+            3,
+        );
         assert_eq!(rec.len(), 1);
         assert!(rec[0].3, "the recovery edge: {:?}", rec);
         // the digest family classifies the detail

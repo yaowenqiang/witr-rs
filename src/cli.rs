@@ -287,6 +287,12 @@ impl Cli {
         if self.alert_user_procs.is_empty() {
             self.alert_user_procs = cfg.alert_user_procs.clone();
         }
+        if self.alert_user_cpu.is_empty() {
+            self.alert_user_cpu = cfg.alert_user_cpu.clone();
+        }
+        if self.alert_user_mem.is_empty() {
+            self.alert_user_mem = cfg.alert_user_mem.clone();
+        }
         if self.alert_new_proc.is_empty() {
             self.alert_new_proc = cfg.alert_new_proc.clone();
         }
@@ -1391,6 +1397,26 @@ pub struct Cli {
         )
     )]
     pub alert_user_procs: Vec<String>,
+
+    #[arg(
+        long = "alert-user-cpu",
+        value_name = "USER=N",
+        help = t(
+            "每用户 CPU% 阈值，可重复：某用户的进程 CPU% 之和连续 5 次采样（约 15s）超过 N 时告警——共享主机上\"谁的进程在吃满两颗核\"点名到属主（--top --by-user 的哨兵孪生）。录制带 user+cpu 列——哨兵回放可判。TUI 和 --watch",
+            "Per-user CPU% threshold, repeatable: alert when a user's processes' CPU% sum exceeds N for 5 consecutive samples (~15s) — \"whose processes are eating two whole cores\" named by owner on shared hosts (the sentinel twin of --top --by-user). Recordings carry the user+cpu columns — the sentinel replay judges it. TUI and --watch"
+        )
+    )]
+    pub alert_user_cpu: Vec<String>,
+
+    #[arg(
+        long = "alert-user-mem",
+        value_name = "USER=N",
+        help = t(
+            "每用户驻留内存阈值（MB），可重复：某用户的进程 RSS 之和连续 5 次采样（约 15s）超过 N MB 时告警——与 --top --by-user 的同时足迹同一语义（逐拍求和）。录制带 user+rss 列——哨兵回放可判。TUI 和 --watch",
+            "Per-user resident-memory threshold (MB), repeatable: alert when a user's processes' RSS sum exceeds N MB for 5 consecutive samples (~15s) — the same simultaneous-footprint semantics as --top --by-user (per-tick sums). Recordings carry the user+rss columns — the sentinel replay judges it. TUI and --watch"
+        )
+    )]
+    pub alert_user_mem: Vec<String>,
 
     #[arg(
         long = "alert-repeat",
