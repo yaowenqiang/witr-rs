@@ -4322,9 +4322,17 @@ impl EpisodeTrack {
     }
 
     /// Feed one tick; `Some` when this tick closed an excursion (the
-    /// fire estimate rides the sweep's tick spacing).
+    /// fire estimate rides the sweep's tick spacing). A wall-clock gap
+    /// wider than two ticks splits the run first — merged recordings'
+    /// sessions aren't continuous time, and an excursion "spanning" the
+    /// gap is a lie the report must not tell.
     fn feed(&mut self, at: i64, over: bool, value: f64, dt: f64) -> Option<ReplayEpisode> {
-        if over {
+        let mut closed_by_gap = None;
+        if self.open && over && (at - self.end) as f64 > dt * 2.0 {
+            closed_by_gap = self.close(dt);
+            self.open = false;
+        }
+        let closed = if over {
             if !self.open {
                 self.open = true;
                 self.start = at;
@@ -4337,7 +4345,8 @@ impl EpisodeTrack {
             None
         } else {
             self.close(dt)
-        }
+        };
+        closed_by_gap.or(closed)
     }
 
     fn close(&mut self, dt: f64) -> Option<ReplayEpisode> {
@@ -12144,6 +12153,52 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_events_by_day_markdown(&days);
         assert!(md.starts_with("| DAY | FIRES | RECOVERS |"), "{md}");
         assert!(md.contains("| 2025-12-19 | 0 | 0 |"), "{md}");
+    }
+
+    #[test]
+    fn episode_tracks_split_on_wall_clock_gaps() {
+        // an excursion straddling two sessions: the same over-ticks
+        // across a 10-minute gap read as TWO episodes, not one lie —
+        // the first fires (5 ticks), the second lists (3 ticks, never
+        // fires)
+        let mut track = EpisodeTrack::new(false);
+        let feed = |track: &mut EpisodeTrack, at: i64| track.feed(at, true, 5.0, 10.0);
+        let mut out = Vec::new();
+        for i in 0..5 {
+            if let Some(e) = feed(&mut track, 1_700_000_000 + i * 10) {
+                out.push(e);
+            }
+        }
+        // the gap: next session starts 600s later
+        for i in 0..3 {
+            if let Some(e) = feed(&mut track, 1_700_000_600 + i * 10) {
+                out.push(e);
+            }
+        }
+        if let Some(e) = track.feed(1_700_000_630, false, 1.0, 10.0) {
+            out.push(e);
+        }
+        assert_eq!(out.len(), 2, "the gap splits the run: {out:?}");
+        assert_eq!(out[0].start, 1_700_000_000);
+        assert_eq!(out[0].ticks, 5);
+        assert_eq!(out[0].fire, Some(1_700_000_040), "the first run's own fire estimate");
+        assert_eq!(out[1].start, 1_700_000_600);
+        assert_eq!(out[1].ticks, 3);
+        assert_eq!(out[1].fire, None);
+
+        // a gap UNDER the split line stays one run
+        let mut track = EpisodeTrack::new(false);
+        for i in 0..6 {
+            let at = if i < 4 {
+                1_700_000_000 + i * 10
+            } else {
+                // 25s later: more than one tick, less than the 2×dt split
+                1_700_000_025 + (i - 4) * 10
+            };
+            let _ = track.feed(at, true, 5.0, 10.0);
+        }
+        let eps = track.feed(1_700_000_100, false, 1.0, 10.0).unwrap();
+        assert_eq!(eps.ticks, 6, "a sub-threshold gap keeps the run whole");
     }
 
     #[test]
