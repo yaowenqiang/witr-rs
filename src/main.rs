@@ -8513,6 +8513,7 @@ fn main() {
                 proc_samples.iter().any(|s| s.conn.is_some()),
                 proc_samples.iter().any(|s| s.net_bps.is_some()),
             );
+            let has_user = proc_samples.iter().any(|s| s.user.is_some());
             for (sentinel, ok, note) in [
                 ("cpu", has_cpu, "cpu readings"),
                 ("mem", has_rss, "rss readings"),
@@ -8525,6 +8526,21 @@ fn main() {
                 ("fd-leak", has_fd, "fd counts (record with --record-fds)"),
                 ("conns", has_conn, "conn counts (record with --record-conns)"),
                 ("net-per-proc", has_net, "tcp rates (record with --record-net)"),
+                (
+                    "user procs",
+                    has_user,
+                    "user attributions",
+                ),
+                (
+                    "user cpu",
+                    has_user && has_cpu,
+                    "user attributions + cpu readings",
+                ),
+                (
+                    "user memory",
+                    has_user && has_rss,
+                    "user attributions + rss readings",
+                ),
             ] {
                 if ok {
                     judgeable.push(sentinel);
@@ -12531,7 +12547,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1
                 ("fd counts".into(), 0),
                 ("conn counts".into(), 0),
             ],
-            judgeable: vec!["load", "cpu", "mem"],
+            judgeable: vec!["load", "cpu", "mem", "user procs"],
             missing: vec!["fds (fd counts (record with --record-fds))".into()],
         };
         let text = render::render_schema_board(&board, &p);
@@ -12540,6 +12556,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1
         assert!(text.contains("fd counts"), "{text}");
         assert!(text.contains("REPLAYABLE HERE"), "{text}");
         assert!(text.contains("load  cpu  mem"), "{text}");
+        assert!(text.contains("user procs"), "{text}");
         assert!(text.contains("MISSING"), "{text}");
         assert!(text.contains("--record-fds"), "{text}");
     }
