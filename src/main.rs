@@ -4954,6 +4954,20 @@ pub(crate) fn replay_process_check(
         &mut out,
     );
     user_metric_eps(&user_mem_rules, &user_mem_ticks, "user memory", &mut out);
+    // --count caps the episode list to the N longest runs (chronology
+    // kept among them) — a noisy recording still reads as a story
+    if let Some(keep) = cli.count {
+        let keep = keep.max(1);
+        if out.len() > keep {
+            let mut by_len: Vec<(usize, ReplayEpisode)> =
+                out.into_iter().enumerate().collect();
+            by_len.sort_by(|a, b| b.1.ticks.cmp(&a.1.ticks).then_with(|| a.0.cmp(&b.0)));
+            by_len.truncate(keep);
+            let mut kept: Vec<(usize, ReplayEpisode)> = by_len;
+            kept.sort_by_key(|(i, _)| *i);
+            out = kept.into_iter().map(|(_, e)| e).collect();
+        }
+    }
     out.sort_by_key(|e| e.start);
     let mut not_judgeable: Vec<&'static str> = Vec::new();
     // the io column needs at least one rate reading; the leak window
@@ -7531,7 +7545,11 @@ fn main() {
         eprintln!("--csv/--markdown are standalone listing formats; drop --json/--tree/--short/--env/--warnings");
         std::process::exit(4);
     }
-    if cli.count.is_some() && cli.top.is_none() && cli.events_digest.is_empty() {
+    if cli.count.is_some()
+        && cli.top.is_none()
+        && cli.events_digest.is_empty()
+        && cli.agg.is_none()
+    {
         eprintln!("--count sizes the --top listing; add --top METRIC");
         std::process::exit(4);
     }
@@ -12362,6 +12380,47 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_events_by_day_markdown(&days);
         assert!(md.starts_with("| DAY | FIRES | RECOVERS |"), "{md}");
         assert!(md.contains("| 2025-12-19 | 0 | 0 |"), "{md}");
+    }
+
+    #[test]
+    fn replay_count_caps_to_the_longest_runs_chronologically() {
+        let cli = |args: &[&str]| cli::Cli::parse_from(["witr"].iter().chain(args.iter()).copied());
+        // three excursions of different lengths: 6, 3, 9 ticks —
+        // --count 2 keeps the 9 and the 6, in start order
+        let mut samples: Vec<ProcSample> = Vec::new();
+        let mut at = 1_766_000_000;
+        let push_run = |samples: &mut Vec<ProcSample>, at: &mut i64, ticks: usize, gap: i64| {
+            *at += gap;
+            for i in 0..ticks {
+                samples.push(proc_fixture(*at + i as i64 * 10, 1, "hog", 90.0, 50.0, 0.0));
+            }
+            *at += ticks as i64 * 10;
+        };
+        push_run(&mut samples, &mut at, 6, 0);
+        push_run(&mut samples, &mut at, 3, 100);
+        push_run(&mut samples, &mut at, 9, 100);
+        let (episodes, nj) = replay_process_check(
+            &samples,
+            &cli(&["--agg", "x", "--check", "--alert-cpu", "50"]),
+        );
+        assert!(nj.is_empty(), "{nj:?}");
+        assert_eq!(episodes.len(), 3, "uncapped shows all three: {episodes:?}");
+        assert_eq!((episodes[0].ticks, episodes[1].ticks, episodes[2].ticks), (6, 3, 9));
+        // --count 1 keeps the longest run alone
+        let (capped1, _) = replay_process_check(
+            &samples,
+            &cli(&["--agg", "x", "--check", "--alert-cpu", "50", "--count", "1"]),
+        );
+        assert_eq!(capped1.len(), 1);
+        assert_eq!(capped1[0].ticks, 9, "the longest run survives the cap");
+        // --count 2 keeps the 9-tick and the 6-tick, start order kept
+        let (capped2, _) = replay_process_check(
+            &samples,
+            &cli(&["--agg", "x", "--check", "--alert-cpu", "50", "--count", "2"]),
+        );
+        assert_eq!(capped2.len(), 2);
+        assert_eq!(capped2[0].ticks, 6, "start order preserved among the kept");
+        assert_eq!(capped2[1].ticks, 9);
     }
 
     #[test]
