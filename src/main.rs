@@ -6274,6 +6274,7 @@ fn heat_color(v: f64) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum HeatMetric {
     Cpu,
+    Mem,
     Fd,
     Threads,
     Conns,
@@ -6284,6 +6285,7 @@ impl HeatMetric {
     fn value(self, s: &ProcSample) -> Option<f64> {
         match self {
             HeatMetric::Cpu => s.cpu,
+            HeatMetric::Mem => s.rss_mb,
             HeatMetric::Fd => s.fd.map(|v| v as f64),
             HeatMetric::Threads => s.threads.map(|v| v as f64),
             HeatMetric::Conns => s.conn.map(|v| v as f64),
@@ -6294,10 +6296,22 @@ impl HeatMetric {
     fn title(self) -> String {
         match self {
             HeatMetric::Cpu => "cpu %".to_string(),
+            HeatMetric::Mem => "resident MB".to_string(),
             HeatMetric::Fd => "open fds".to_string(),
             HeatMetric::Threads => "threads".to_string(),
             HeatMetric::Conns => "established conns".to_string(),
             HeatMetric::Net => "TCP MB/s".to_string(),
+        }
+    }
+
+    /// The value as titles and cell tooltips phrase it — MB-family
+    /// columns read as bytes, cpu keeps its percent.
+    fn phrase(self, v: f64) -> String {
+        match self {
+            HeatMetric::Cpu => format!("{v:.1}%"),
+            HeatMetric::Mem => crate::util::fmt_bytes((v * 1024.0 * 1024.0) as u64),
+            HeatMetric::Net => format!("{:.2}MB/s", v / 1048576.0),
+            _ => format!("{v:.0}"),
         }
     }
 }
@@ -6349,28 +6363,14 @@ fn proc_heatmap_svg(samples: &[ProcSample], metric: HeatMetric) -> String {
     let rank = |pid: Pid| top.iter().position(|(p, _, _)| *p == pid);
     // the per-row label carries the rank measure: cpu the integral, the
     // rest the peak
-    let rank_label = |a: f64| {
-        if metric == HeatMetric::Cpu {
-            format!("({a:.0}%)")
-        } else if metric == HeatMetric::Net {
-            format!("({} MB/s)", a / 1048576.0)
-        } else {
-            format!("({a:.0})")
-        }
-    };
+    let rank_label = |a: f64| format!("({})", metric.phrase(a));
 
     let mut svg = format!(
         "<div style=\"display:inline-block;margin:8px\"><svg width=\"{w}\" height=\"{h:.0}\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"ui-monospace,Menlo,monospace\">\
 <text x=\"6\" y=\"14\" font-size=\"12\" fill=\"#8899a6\">top {} processes · {} · peak {}</text>",
         top.len(),
         metric.title(),
-        if metric == HeatMetric::Cpu {
-            format!("{peak:.1}%")
-        } else if metric == HeatMetric::Net {
-            format!("{:.1}MB/s", peak / 1048576.0)
-        } else {
-            format!("{peak:.0}")
-        },
+        metric.phrase(peak),
     );
     for (i, (_, name, a)) in top.iter().enumerate() {
         let y = top_h + cell_h * i as f64;
@@ -6399,11 +6399,7 @@ fn proc_heatmap_svg(samples: &[ProcSample], metric: HeatMetric) -> String {
         let cw = ((w - label_w - 12.0) / span * 1000.0).max(2.0) / 1000.0;
         let x1 = x(s.at);
         let y = top_h + cell_h * ri as f64;
-        let shown = if metric == HeatMetric::Net {
-            format!("{:.2}MB/s", v / 1048576.0)
-        } else {
-            format!("{v:.0}")
-        };
+        let shown = metric.phrase(v);
         svg.push_str(&format!(
             "<rect x=\"{x1:.1}\" y=\"{y:.1}\" width=\"{cw:.1}\" height=\"{:.1}\" fill=\"{}\"><title>{} (pid {}) · {} · {}</title></rect>",
             cell_h - 2.0,
@@ -6509,6 +6505,10 @@ fn plot_html(points: &[SysPoint], proc_samples: &[ProcSample]) -> String {
     // where the data exists
     let mut heatmap = proc_heatmap_svg(proc_samples, HeatMetric::Cpu);
     for (metric, carried) in [
+        (
+            HeatMetric::Mem,
+            proc_samples.iter().any(|s| s.rss_mb.is_some()),
+        ),
         (HeatMetric::Fd, proc_samples.iter().any(|s| s.fd.is_some())),
         (
             HeatMetric::Threads,
@@ -13863,9 +13863,9 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
             sample(200, 1, "idle", 2.0),
         ];
         let svg = proc_heatmap_svg(&samples, HeatMetric::Cpu);
-        assert!(svg.contains("hog (185%)"), "the top row names the hog: {svg}");
+        assert!(svg.contains("hog (185.0%)"), "the top row names the hog: {svg}");
         assert!(svg.contains("peak 95.0%"), "{svg}");
-        assert!(svg.contains("idle (3%)"), "the low row still exists: {svg}");
+        assert!(svg.contains("idle (3.0%)"), "the low row still exists: {svg}");
         assert!(
             svg.contains("fill=\"#ff7") || svg.contains("fill=\"#fe"),
             "hot cells sit in the red family: {svg}"
@@ -13920,6 +13920,42 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         assert!(svg.contains("hoarder (900)"), "peak ranks first: {svg}");
         assert!(svg.contains("peak 900"), "{svg}");
         assert!(svg.contains("· 900"), "{svg}");
+
+        // the resident-MB heatmap rides every real recording: ranks by
+        // the held peak, phrases as bytes
+        let mut mem_samples: Vec<ProcSample> = fd_samples
+            .iter()
+            .map(|s| ProcSample {
+                at: s.at,
+                pid: s.pid,
+                name: s.name.clone(),
+                cpu: Some(2.0),
+                rss_mb: if s.pid == 7 { Some(1500.0) } else { Some(50.0) },
+                user: None,
+                io_bps: None,
+                fd: None,
+                threads: None,
+                conn: None,
+                net_bps: None,
+            })
+            .collect();
+        mem_samples.push(ProcSample {
+            at: 500,
+            pid: 7,
+            name: "hoarder".into(),
+            cpu: Some(2.0),
+            rss_mb: Some(2048.0),
+            user: None,
+            io_bps: None,
+            fd: None,
+            threads: None,
+            conn: None,
+            net_bps: None,
+        });
+        let svg = proc_heatmap_svg(&mem_samples, HeatMetric::Mem);
+        assert!(svg.contains("resident MB"), "{svg}");
+        assert!(svg.contains("hoarder (2.0G)"), "peak rss ranks first: {svg}");
+        assert!(svg.contains("peak 2.0G"), "{svg}");
     }
 
     #[test]
