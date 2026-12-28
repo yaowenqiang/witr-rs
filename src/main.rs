@@ -7573,6 +7573,54 @@ fn main() {
         eprintln!("--schema describes an --agg recording; add --agg FILE");
         std::process::exit(4);
     }
+    // the resident mode vs the one-shot writers: --serve holds /metrics
+    // open while a writer that writes-and-exits runs — one of the two
+    // silently swallows the other depending on branch order. Refused by
+    // name, never silently ordered.
+    if cli.serve.is_some() {
+        let one_shots = [
+            (cli.agg.is_some(), "--agg"),
+            (!cli.plot.is_empty() || !cli.plot_events.is_empty(), "--plot"),
+            (cli.export_grafana.is_some(), "--export-grafana"),
+            (cli.export_alert_rules.is_some(), "--export-alert-rules"),
+            (cli.config_template.is_some(), "--config-template"),
+        ];
+        let hits: Vec<&str> = one_shots
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| *name)
+            .collect();
+        if !hits.is_empty() {
+            eprintln!(
+                "--serve holds /metrics open; {} writes and exits — pick one",
+                hits.join(" + ")
+            );
+            std::process::exit(4);
+        }
+    }
+    // the one-shot boards vs the TUI openers and the chart writer: the
+    // board branch runs first, silently eating the other flag
+    if cli.agg.is_some() {
+        let conflicts = [
+            (cli.replay.is_some(), "--replay"),
+            (cli.samples.is_some(), "--samples"),
+            (!cli.plot.is_empty() || !cli.plot_events.is_empty(), "--plot"),
+            (cli.report_html.is_some(), "--report-html"),
+        ];
+        let hits: Vec<&str> = conflicts
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| *name)
+            .collect();
+        if !hits.is_empty() {
+            eprintln!(
+                "--agg renders one board; {} opens the TUI or writes charts — pick one",
+                hits.join(" + ")
+            );
+            std::process::exit(4);
+        }
+    }
+
     if cli.compare.is_some() && cli.agg.is_none() && cli.events_digest.is_empty() {
         eprintln!(
             "--compare contrasts two recordings (--agg FILE) or two alert windows (--events-digest FILE); give the this-window file first"
@@ -8292,6 +8340,21 @@ fn main() {
         if machine_compare && cli.by_user {
             eprintln!(
                 "--agg --sys --compare folds machine windows, not process rows — --by-user has nothing to fold here"
+            );
+            std::process::exit(4);
+        }
+        if cli.count.is_some() && (cli.sys || cli.schema || machine_compare) {
+            eprintln!(
+                "--count caps ranked rows; the machine profile / schema / machine-compare boards are fixed-width — drop one"
+            );
+            std::process::exit(4);
+        }
+        // the fixed-width boards (machine profile, schema, machine
+        // compare) have no rank to size — --count there is a silent
+        // no-op today, refused by name tomorrow
+        if cli.count.is_some() && (cli.sys || cli.schema || machine_compare) {
+            eprintln!(
+                "--count caps ranked rows; the machine profile / schema / machine-compare boards are fixed-width — drop one"
             );
             std::process::exit(4);
         }
