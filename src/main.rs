@@ -4174,9 +4174,15 @@ pub(crate) struct SysPoint {
 /// both). Unparseable lines are skipped; empty input is an error.
 pub(crate) fn parse_record_system(text: &str) -> Result<Vec<SysPoint>, String> {
     let mut out = Vec::new();
-    let mut lines = text.lines().peekable();
+    let mut lines = text
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .peekable();
     // CSV: a header naming the columns (order-tolerant), then `_system` rows
-    if let Some(first) = lines.peek() {
+    if let Some(first) = lines
+        .peek()
+        .map(|l| l.strip_prefix('\u{feff}').unwrap_or(l))
+    {
         if first.starts_with("timestamp,") {
             let header: Vec<&str> = first.split(',').collect();
             let col = |name: &str| header.iter().position(|c| *c == name);
@@ -5750,8 +5756,17 @@ pub(crate) fn events_by_hour(text: &str, since: i64, host: Option<&str>) -> Vec<
 
 pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
     let mut out = Vec::new();
-    let mut lines = text.lines().peekable();
-    if let Some(first) = lines.peek() {
+    // tolerate a UTF-8 BOM (an editor prefix) and CRLF endings (a
+    // Windows round-trip) — neither is the recorder's output, both
+    // reach the tool through Excel and scp detours
+    let mut lines = text
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .peekable();
+    if let Some(first) = lines
+        .peek()
+        .map(|l| l.strip_prefix('\u{feff}').unwrap_or(l))
+    {
         if first.starts_with("timestamp,") {
             let header: Vec<&str> = first.split(',').collect();
             let col = |name: &str| header.iter().position(|c| *c == name);
@@ -12581,6 +12596,37 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_events_by_day_markdown(&days);
         assert!(md.starts_with("| DAY | FIRES | RECOVERS |"), "{md}");
         assert!(md.contains("| 2025-12-19 | 0 | 0 |"), "{md}");
+    }
+
+    #[test]
+    fn record_parsers_tolerate_bom_and_crlf() {
+        // a BOM prefix (an editor's gift) must not hide the header, and
+        // CRLF endings (a Windows round-trip) must not silently drop the
+        // trailing column — both reach the tool through Excel and scp
+        // detours
+        let body = "\
+timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1,sys_mem_pct,sys_procs,sys_net_bps,sys_zombies,sys_dstates,sys_failed_units,sys_mem_eta_hours,fd_count,threads,conn_count,net_bps
+1700000000,7,root,worker,2.0,50,0,0,,1.0,40.0,82,1024,0,0,0,,412,34,9,2097152
+1700000000,_system,-,system,1.0,4096,,,,1.0,40.0,82,1024,0,0,0,,,,
+";
+        let bom = format!("\u{feff}{body}");
+        let ps = parse_record_processes(&bom);
+        assert_eq!(ps.len(), 1, "the BOM does not hide the header");
+        assert_eq!(ps[0].fd, Some(412));
+        let pts = parse_record_system(&bom).unwrap();
+        assert_eq!(pts.len(), 1, "the BOM does not hide the header either");
+        assert_eq!(pts[0].net_bps, Some(1024.0));
+
+        let crlf = body.replace('\n', "\r\n");
+        let ps = parse_record_processes(&crlf);
+        assert_eq!(ps.len(), 1);
+        // the trailing column survives the \r — this was the silent loss
+        assert_eq!(ps[0].net_bps, Some(2_097_152.0));
+        assert_eq!(ps[0].fd, Some(412));
+        let pts = parse_record_system(&crlf).unwrap();
+        assert_eq!(pts.len(), 1);
+        let bom_pts = parse_record_system(&format!("\u{feff}{body}")).unwrap();
+        assert_eq!(bom_pts.len(), 1);
     }
 
     #[test]
