@@ -93,6 +93,22 @@ job. Two failure shapes have occurred:
    fix what the new lint flags. Never "fix blind" by pattern-matching
    the lint name alone — reproduce locally first.
 
+**The re-tag trap** (bit hard in Dec 2025): a delete/re-push that
+recreates the tag with bare `git tag vX.Y.Z` stamps **the current
+HEAD**, not the version's commit — once the ladder re-tags older
+versions, HEAD has moved on and the tag silently points at the newest
+commit. A release then ships the wrong build under the old version
+number (three releases were built from the v1.3.67 tree this way). The
+rule: recreate tags with an explicit sha, never at HEAD —
+```bash
+git tag -f vX.Y.Z <commit-sha> && git push -f origin vX.Y.Z
+```
+— and after any re-tag, verify `git ls-remote --tags origin vX.Y.Z`
+matches the expected sha *before* trusting the build. Healing releases
+that shipped wrong builds: push the corrected tag and let
+action-gh-release overwrite the same-named assets on the existing
+release, then confirm the assets' `updated_at` moved.
+
 After any rerun, verify from the releases API (not the runs list):
 
 ```bash

@@ -446,12 +446,20 @@ witr-rs --by-name             # 按 (名字, 用户) 聚合整表：N / ΣCPU / 
 witr-rs --by-name --watch 5   # 聚合视图常驻刷新
 witr-rs nginx --pids-only     # 只打印匹配 pid（管道喂 xargs kill；无匹配退出码 2）
 witr-rs --record rec.csv --watch 5 --alert-load 4 --alert-service-mem 512  # 录制:逐拍样本落盘(看门狗与录制同跑)
+witr-rs --watch 5 --record day.csv --record-fds  # 采一晚带句柄计数,白天 --agg --check --alert-fd 复盘
+witr-rs --watch 5 --alert-user-cpu "www=200" --install-service  # 每用户看门狗:谁吃满两颗核点名到属主
 witr-rs --agg rec.csv                 # 回看榜:这一小时谁吃了最多的 CPU(采样数/均值峰值/累计 CPU 时间/内存/IO)
 witr-rs --agg rec.csv --by-user       # 按用户上卷:该用户同一时刻的驻留足迹与全员积分
 witr-rs --agg this-week.csv --compare last-week.csv  # 两窗对比:NEW/GONE 逐身份差分,|Δ| 降序
 witr-rs --agg rec.csv --check --alert-load 4 --alert-service-cpu 80  # 哨兵回放:把阈值放到历史数据上,逐窗口报
 witr-rs --agg rec.csv --sys           # 机器窗口画像:cpu/内存/负载均值峰值、网络搬运总量、水位计数
+witr-rs --agg rec.csv --schema          # 录制自描述:带什么列、能判哪些哨兵、缺什么怎么补采
+witr-rs --agg this-week.csv --compare last-week.csv --sys  # 机器对比:两周画像 BASE→THIS→Δ
+witr-rs --agg day.csv --check --alert-fd 500  # 句柄阈值回放(--record-fds 采的录制)
 witr-rs --events-digest logs/*.jsonl --since 168h  # 哨兵体检:一周日志的告警频率/MTTR/还在开着几条
+witr-rs --events-digest this.jsonl --compare last.jsonl  # 告警对比:哪个哨兵变吵了
+witr-rs --events-digest logs/*.jsonl --by-day   # 按天直方图:哪天最吵、哪天安静
+witr-rs --events-digest logs/*.jsonl --by-hour  # 按小时分布:告警是不是总在凌晨三点
 witr-rs --config-template /etc/witr-watchdog.toml  # 看门狗三步之一:起步画像(全部键带注释)
 witr-rs --config /etc/witr-watchdog.toml --install-service  # 三步之三:单元引用画像,改文件+reload 即重调
 witr-rs --services --conns-by-unit    # 服务×连接矩阵:哪个单元握最多连接、在和谁说话

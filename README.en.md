@@ -420,12 +420,20 @@ witr-rs --watch 30 --alert-timers-stale 2  # timer-staleness sentinel: a per-min
 witr-rs --timers              # systemd timers patrol: next/last trigger, elapsed, activated service (never-fired flagged yellow)
 witr-rs --doctor              # environment self-check: what works, what's missing and why, what goes silent (exit 0 always): new identities/ports/failed services named line by line (exit 1 on drift)
 witr-rs --record rec.csv --watch 5 --alert-load 4 --alert-service-mem 512  # record: per-tick samples land while the watchdog runs
+witr-rs --watch 5 --record day.csv --record-fds  # record a night with handle counts; replay in the morning with --agg --check --alert-fd
+witr-rs --watch 5 --alert-user-cpu "www=200" --install-service  # the per-user watchdog: who is eating two cores, named by owner
 witr-rs --agg rec.csv                 # look back: who ate the most CPU this hour (samples, avg/peak, CPU-time, RSS, IO)
 witr-rs --agg rec.csv --by-user       # roll up by owner: simultaneous footprint and everyone's integral
 witr-rs --agg this-week.csv --compare last-week.csv  # two windows: NEW/GONE identity diffs ranked by |delta|
 witr-rs --agg rec.csv --check --alert-load 4 --alert-service-cpu 80  # sentinel replay: the thresholds over history, window by window
 witr-rs --agg rec.csv --sys           # machine window: cpu/mem/load means and peaks, network bytes moved, waterlines
+witr-rs --agg rec.csv --schema          # the recording's self-description: what columns it carries, what it can judge
+witr-rs --agg this-week.csv --compare last-week.csv --sys  # machine compare: two profiles, BASE -> THIS -> delta
+witr-rs --agg day.csv --check --alert-fd 500  # the fd threshold replayed (from a --record-fds recording)
 witr-rs --events-digest logs/*.jsonl --since 168h  # sentinel health: a week's fire counts / MTTR / still-open
+witr-rs --events-digest this.jsonl --compare last.jsonl  # the alert compare: which sentinel got louder
+witr-rs --events-digest logs/*.jsonl --by-day   # the by-day histogram: which day was the noisy one
+witr-rs --events-digest logs/*.jsonl --by-hour  # the by-hour histogram: do the alerts cluster at 3am
 witr-rs --config-template /etc/witr-watchdog.toml  # watchdog step one: the starter profile (every key, commented)
 witr-rs --config /etc/witr-watchdog.toml --install-service  # step three: the unit references the profile — edit + reload retunes
 witr-rs --services --conns-by-unit    # services×connections matrix: who holds connections, talking to whom
