@@ -6349,6 +6349,35 @@ fn proc_heatmap_svg(samples: &[ProcSample], metric: HeatMetric) -> String {
     }
     let t0 = samples.iter().map(|s| s.at).min().unwrap_or(0);
     let t1 = samples.iter().map(|s| s.at).max().unwrap_or(t0).max(t0 + 1);
+    // the tile budget: one rect per sample on a month-long recording is
+    // 400k SVG nodes no browser wants — collapse to (identity, bucket)
+    // tiles keeping each bucket's worst value, ranking untouched
+    let mut quads: Vec<(i64, Pid, String, f64)> = samples
+        .iter()
+        .filter_map(|s| metric.value(s).map(|v| (s.at, s.pid, s.name.clone(), v)))
+        .collect();
+    quads.sort_by_key(|q| q.0);
+    let mut tiles = quads.clone();
+    let tile_budget = 12 * 400;
+    if quads.len() > tile_budget {
+        let span = (t1 - t0).max(1);
+        let bucket_secs = std::cmp::max(span / 400, 1);
+        let mut acc: std::collections::HashMap<(Pid, i64), (f64, String, i64)> =
+            Default::default();
+        for (at, pid, name, v) in &quads {
+            let b = (at - t0) / bucket_secs;
+            let e = acc.entry((*pid, b)).or_insert((*v, name.clone(), *at));
+            if *v > e.0 {
+                e.0 = *v;
+            }
+            e.2 = *at;
+        }
+        tiles = acc
+            .into_iter()
+            .map(|((pid, b), (v, name, _at))| (t0 + b * bucket_secs + bucket_secs, pid, name, v))
+            .collect();
+        tiles.sort_by_key(|q| q.0);
+    }
     let peak = samples
         .iter()
         .filter_map(|s| metric.value(s))
@@ -6381,13 +6410,13 @@ fn proc_heatmap_svg(samples: &[ProcSample], metric: HeatMetric) -> String {
             rank_label(*a),
         ));
     }
-    for s in samples {
-        let Some(ri) = rank(s.pid) else {
+    for (at_q, pid_q, name_q, v) in &tiles {
+        let s_at = *at_q;
+        let s = (s_at, *pid_q, name_q, *v);
+        let Some(ri) = rank(s.1) else {
             continue;
         };
-        let Some(v) = metric.value(s) else {
-            continue;
-        };
+        let v = s.3;
         // half-cell-wide tiles with a 1px gutter — reads as a grid, keeps
         // the SVG from doubling as a wall of fill. cpu is already 0-100;
         // the other columns normalize against the column's peak
@@ -6397,16 +6426,16 @@ fn proc_heatmap_svg(samples: &[ProcSample], metric: HeatMetric) -> String {
             heat_color(v / peak * 100.0)
         };
         let cw = ((w - label_w - 12.0) / span * 1000.0).max(2.0) / 1000.0;
-        let x1 = x(s.at);
+        let x1 = x(s.0);
         let y = top_h + cell_h * ri as f64;
         let shown = metric.phrase(v);
         svg.push_str(&format!(
             "<rect x=\"{x1:.1}\" y=\"{y:.1}\" width=\"{cw:.1}\" height=\"{:.1}\" fill=\"{}\"><title>{} (pid {}) · {} · {}</title></rect>",
             cell_h - 2.0,
             color,
-            crate::render::html_escape(&s.name),
-            s.pid,
-            at(s.at),
+            crate::render::html_escape(s.2),
+            s.1,
+            at(s.0),
             shown,
         ));
     }
@@ -6420,9 +6449,63 @@ fn proc_heatmap_svg(samples: &[ProcSample], metric: HeatMetric) -> String {
     svg
 }
 
+/// The per-chart point budget for `--plot`: buckets keep min/max, so
+/// 4000 points draw every spike a month-long recording carries.
+const PLOT_POINT_BUDGET: usize = 4000;
+
+/// The plot's point budget: a month-long recording is 400k+ samples —
+/// nine full-resolution polylines would render a chart no browser wants.
+/// Buckets the series into `target` slots keeping each slot's **min and
+/// max** in index order, so a spike in a thousand-sample bucket still
+/// draws; gaps (None) collapse to their neighbours' bucket.
+fn thin_series(values: &[Option<f64>], target: usize) -> Vec<Option<f64>> {
+    if values.len() <= target {
+        return values.to_vec();
+    }
+    let bucket = values.len() as f64 / target as f64;
+    let mut out: Vec<Option<f64>> = Vec::with_capacity(target * 2);
+    for b in 0..target {
+        let lo = (b as f64 * bucket) as usize;
+        let hi = (((b + 1) as f64 * bucket) as usize).clamp(lo + 1, values.len());
+        let mut min: Option<(usize, f64)> = None;
+        let mut max: Option<(usize, f64)> = None;
+        for (i, v) in values[lo..hi].iter().enumerate() {
+            if let Some(v) = v {
+                let i = lo + i;
+                let better_min = min.as_ref().is_none_or(|(_, m)| *v < *m);
+                let better_max = max.as_ref().is_none_or(|(_, m)| *v > *m);
+                if better_min {
+                    min = Some((i, *v));
+                }
+                if better_max {
+                    max = Some((i, *v));
+                }
+            }
+        }
+        match (min, max) {
+            (Some((mi, mv)), Some((xi, xv))) => {
+                // index order so the polyline never doubles back
+                if mi <= xi {
+                    out.push(Some(mv));
+                    if xi != mi {
+                        out.push(Some(xv));
+                    }
+                } else {
+                    out.push(Some(xv));
+                    out.push(Some(mv));
+                }
+            }
+            (Some((_, mv)), None) | (None, Some((_, mv))) => out.push(Some(mv)),
+            (None, None) => out.push(None),
+        }
+    }
+    out
+}
+
 /// One inline-SVG line chart of `values` (None gaps skipped), w×h, with a
 /// last-value label. Self-contained: polyline + text only.
 fn svg_series(name: &str, unit: &str, values: &[Option<f64>], t0: i64, t1: i64) -> String {
+    let values = thin_series(values, PLOT_POINT_BUDGET);
     let pts: Vec<(f64, f64)> = values
         .iter()
         .enumerate()
@@ -6537,6 +6620,60 @@ fn plot_html(points: &[SysPoint], proc_samples: &[ProcSample]) -> String {
     )
 }
 
+/// The overlay twin of [`thin_series`]: the series arrive as resolved
+/// (unix_time, value) points with differing lengths and cadences —
+/// bucket by time across the shared window, keep each bucket's min and
+/// max in time order.
+fn thin_points(
+    pts: &[(i64, f64)],
+    t0: i64,
+    t1: i64,
+    target: usize,
+) -> Vec<(i64, f64)> {
+    if pts.len() <= target || t1 <= t0 {
+        return pts.to_vec();
+    }
+    let bucket = (t1 - t0) as f64 / target as f64;
+    let mut out: Vec<(i64, f64)> = Vec::with_capacity(target * 2);
+    let mut idx = 0;
+    for b in 0..target {
+        let lo = t0 + (b as f64 * bucket) as i64;
+        let hi = t0 + (((b + 1) as f64 * bucket) as i64);
+        let mut min: Option<(i64, f64)> = None;
+        let mut max: Option<(i64, f64)> = None;
+        while idx < pts.len() && pts[idx].0 < hi {
+            let (at, v) = pts[idx];
+            if at >= lo {
+                let better_min = min.as_ref().is_none_or(|(_, m)| v < *m);
+                let better_max = max.as_ref().is_none_or(|(_, m)| v > *m);
+                if better_min {
+                    min = Some((at, v));
+                }
+                if better_max {
+                    max = Some((at, v));
+                }
+            }
+            idx += 1;
+        }
+        match (min, max) {
+            (Some((mi, mv)), Some((xi, xv))) => {
+                if mi <= xi {
+                    out.push((mi, mv));
+                    if xi != mi {
+                        out.push((xi, xv));
+                    }
+                } else {
+                    out.push((xi, xv));
+                    out.push((mi, mv));
+                }
+            }
+            (Some(p), None) | (None, Some(p)) => out.push(p),
+            (None, None) => {}
+        }
+    }
+    out
+}
+
 /// One inline-SVG overlay chart: every series (already resolved to
 /// `(unix_time, value)` points) drawn in its own color on a shared
 /// time-based x-axis. `--plot a.csv b.csv` flavor — recordings of
@@ -6561,6 +6698,7 @@ fn svg_overlay(
         .iter()
         .filter(|(_, pts)| !pts.is_empty())
         .map(|(color, pts)| {
+            let pts = thin_points(pts, t0, t1, PLOT_POINT_BUDGET);
             let poly: String = pts
                 .iter()
                 .map(|(t, v)| format!("{:.1},{:.1}", x(*t), y(*v)))
@@ -12443,6 +12581,20 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         let md = render::render_events_by_day_markdown(&days);
         assert!(md.starts_with("| DAY | FIRES | RECOVERS |"), "{md}");
         assert!(md.contains("| 2025-12-19 | 0 | 0 |"), "{md}");
+    }
+
+    #[test]
+    fn thin_series_keeps_bucket_min_and_max() {
+        // a spike buried mid-bucket survives the thinning — the min/max
+        // pair per bucket, in index order
+        let mut values: Vec<Option<f64>> = vec![Some(1.0); 1000];
+        values[137] = Some(99.0);
+        let thinned = thin_series(&values, 10);
+        assert!(thinned.len() <= 20, "{} points", thinned.len());
+        assert!(thinned.iter().any(|v| v.map_or(false, |v| v == 99.0)), "the spike survives: {thinned:?}");
+        // under budget → unchanged (bit-identical plots for small files)
+        let small = vec![Some(1.0), Some(2.0), None, Some(3.0)];
+        assert_eq!(thin_series(&small, 4000), small);
     }
 
     #[test]
