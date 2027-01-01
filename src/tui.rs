@@ -2707,16 +2707,28 @@ impl TuiApp {
             Some(v) => format!("{v:.1}{unit}"),
             None => "-".into(),
         };
+        // the five headline readings always; the waterline columns
+        // (v0.53+ recordings) ride along when the file carries them
+        let mut readout = format!(
+            "  cpu {}  mem {}  load {}  net {}  procs {}",
+            f(p.cpu, "%"),
+            f(p.mem_pct, "%"),
+            f(p.load1, ""),
+            f(p.net_bps.map(|b| b / 1048576.0), "MB/s"),
+            p.procs,
+        );
+        if self.samples.iter().any(|s| s.zombies > 0 || s.dstates > 0 || s.failed_units > 0) {
+            readout.push_str(&format!(
+                "  zomb {}  D {}  fail {}",
+                p.zombies, p.dstates, p.failed_units,
+            ));
+        }
+        if let Some(h) = p.mem_eta_hours {
+            readout.push_str(&format!("  eta {h:.1}h"));
+        }
         lines.push(Line::from(vec![
             Span::styled(format!("{:>10}", at.get(at.len() - 8..).unwrap_or("")), Style::new().bold()),
-            Span::raw(format!(
-                "  cpu {}  mem {}  load {}  net {}  procs {}",
-                f(p.cpu, "%"),
-                f(p.mem_pct, "%"),
-                f(p.load1, ""),
-                f(p.net_bps.map(|b| b / 1048576.0), "MB/s"),
-                p.procs,
-            )),
+            Span::raw(readout),
         ]));
         lines.push(Line::from(styled(
             Style::new().fg(MID),
