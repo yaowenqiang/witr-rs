@@ -159,6 +159,14 @@ const EXAMPLES_ZH: &str = "示例：
   witr-rs --top threads    线程数最多的进程（--top conn 看谁攥着最多连接）
   witr-rs --watch 10 --alert-container   无头容器哨兵：容器退出/OOM/crash loop 即喊
   witr-rs --watch 5 --alert-deviation 10   自基线哨兵：安静进程突然持续繁忙即喊
+  witr-rs --agg day.csv --schema   这份录制带什么、能判哪些哨兵
+  witr-rs --agg day.csv --check --alert-fd 500   把句柄阈值放到昨晚的录制上
+  witr-rs --events-digest logs/*.jsonl --by-day   哪天最吵、哪天安静
+  witr-rs --events-digest this.jsonl --compare last.jsonl   哪个哨兵变吵了
+  witr-rs --plot load.csv load-after.csv   自包含 html 曲线图,多文件叠加
+  witr-rs --samples load.csv   在 TUI 里逐时刻走查录制的机器曲线
+  witr-rs --watch 5 --record day.csv --record-fds   采一晚,白天复盘
+  witr-rs --watch 5 --alert-user-cpu 'www=200' --install-service   每用户看门狗
   witr-rs --man witr-rs.1  写出 man 手册页";
 
 const EXAMPLES_EN: &str = "Examples:
@@ -206,6 +214,14 @@ const EXAMPLES_EN: &str = "Examples:
   witr-rs --top threads    most-threaded processes (--top conn for who holds the most connections)
   witr-rs --watch 10 --alert-container   headless container sentinel: exit/OOM/crash loop shouts
   witr-rs --watch 5 --alert-deviation 10   self-baseline sentinel: a quiet process suddenly staying busy shouts
+  witr-rs --agg day.csv --schema   what does this recording carry, what can it judge
+  witr-rs --agg day.csv --check --alert-fd 500   replay last night against the fd threshold
+  witr-rs --events-digest logs/*.jsonl --by-day   which day was the noisy one
+  witr-rs --events-digest this.jsonl --compare last.jsonl   which sentinel got louder
+  witr-rs --plot load.csv load-after.csv   self-contained html charts, curves overlaid
+  witr-rs --samples load.csv   walk the recording's machine curves in the TUI
+  witr-rs --watch 5 --record day.csv --record-fds   record a night, replay it in the morning
+  witr-rs --watch 5 --alert-user-cpu 'www=200' --install-service   the per-user watchdog
   witr-rs --man witr-rs.1  write the man page";
 
 fn examples() -> &'static str {
