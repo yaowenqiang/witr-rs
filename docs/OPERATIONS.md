@@ -91,7 +91,18 @@ job. Two failure shapes have occurred:
    failure names the lint (`unnecessary_lazy_evaluations` arrived in
    clippy 1.101). Fix: `rustup update stable`, re-run local clippy,
    fix what the new lint flags. Never "fix blind" by pattern-matching
-   the lint name alone — reproduce locally first.
+   the lint name alone — reproduce locally first. The mirror trap:
+   adding tests *after* the last clippy pass — `cargo test` compiles
+   the test targets but never lints them; re-run
+   `cargo clippy --all-targets` whenever a round adds test code (CI
+   caught `unnecessary_map_or` in a thin_series test this way).
+4. **Stuck-then-cancelled CI runs**: a `test` job can sit
+   `in_progress` for hours and then surface as `cancelled` — GitHub's
+   runner never actually executed it (capacity again, ubuntu flavor).
+   There is no rerun without admin; retrigger by pushing an empty
+   commit (`git commit --allow-empty -m "chore: retrigger CI"`) — the
+   retry usually completes in minutes. Check `updated_at` vs
+   `created_at` on the run to see whether it ever made progress.
 
 **The re-tag trap** (bit hard in Dec 2025): a delete/re-push that
 recreates the tag with bare `git tag vX.Y.Z` stamps **the current
