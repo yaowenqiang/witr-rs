@@ -120,11 +120,16 @@ that shipped wrong builds: push the corrected tag and let
 action-gh-release overwrite the same-named assets on the existing
 release, then confirm the assets' `updated_at` moved.
 
-After any rerun, verify from the releases API (not the runs list):
+After any rerun, verify from the releases API (not the runs list) —
+or with the verification tool, which downloads the assets, checks every
+sha256 against `sha256sums.txt`, runs the linux binary and confirms its
+`--version` matches the tag (the re-tag trap's wrong-build class is
+invisible to an asset-count check):
 
 ```bash
 curl -s https://api.github.com/repos/{owner}/{repo}/releases/tags/vX.Y.Z \
   | python3 -c "import json,sys; r=json.load(sys.stdin); print(len(r['assets']))"
+python3 tools/release_check.py vX.Y.Z          # full artifact verification
 ```
 
 Six assets: two darwin tarballs, two musl tarballs, the msvc zip, and
