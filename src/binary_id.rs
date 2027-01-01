@@ -55,7 +55,13 @@ pub fn hash_file(path: &str) -> Option<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    // sha2 0.11's Output is a plain byte array — hex it by hand
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(hex)
 }
 
 /// Command exit + combined stdout/stderr output (codesign writes its
