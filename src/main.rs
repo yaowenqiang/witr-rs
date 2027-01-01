@@ -12591,7 +12591,7 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_rbps,io_wbps,gpu_sm,sys_load1,sys_mem_
         values[137] = Some(99.0);
         let thinned = thin_series(&values, 10);
         assert!(thinned.len() <= 20, "{} points", thinned.len());
-        assert!(thinned.iter().any(|v| v.map_or(false, |v| v == 99.0)), "the spike survives: {thinned:?}");
+        assert!(thinned.iter().any(|v| v.is_some_and(|x| x == 99.0)), "the spike survives: {thinned:?}");
         // under budget → unchanged (bit-identical plots for small files)
         let small = vec![Some(1.0), Some(2.0), None, Some(3.0)];
         assert_eq!(thin_series(&small, 4000), small);
