@@ -508,6 +508,9 @@ pub fn load() -> Config {
     pub fn parse(text: &str) -> (Config, Vec<String>) {
         let mut cfg = Config::default();
         let mut warnings = Vec::new();
+        // an editor's BOM prefix would otherwise turn the first key into
+        // "unknown key" — the config's first line silently dropped
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for (n, raw) in text.lines().enumerate() {
             let n = n + 1;
             let line = raw.trim();

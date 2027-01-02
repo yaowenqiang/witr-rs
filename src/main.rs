@@ -6819,9 +6819,15 @@ fn plot_html_multi(named: &[(String, Vec<SysPoint>)]) -> String {
 /// ignores unknown fields) and broken lines skip — it's a log, not a
 /// contract.
 fn parse_events_jsonl(text: &str) -> Vec<history::TuiEvent> {
-    text.lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.strip_prefix(BOM_CHAR).unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Ok(ev) = serde_json::from_str::<history::TuiEvent>(line) {
+            out.push(ev);
+        }
+    }
+    out
 }
 
 /// One process's life as the log saw it: a pid from its start (or the
@@ -12893,6 +12899,23 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1
         assert!(text.contains("user procs"), "{text}");
         assert!(text.contains("MISSING"), "{text}");
         assert!(text.contains("--record-fds"), "{text}");
+    }
+
+    #[test]
+    fn parse_events_jsonl_and_config_tolerate_bom_and_crlf() {
+        let ev = r#"{"kind":"started","at_unix":1766000000,"pid":1,"name":"svc","detail":""}
+{"kind":"exited","at_unix":1766000100,"pid":1,"name":"svc","detail":""}
+"#;
+        let bom = format!("\u{feff}{ev}");
+        let parsed = parse_events_jsonl(&bom);
+        assert_eq!(parsed.len(), 2, "the BOM does not eat the first line: {parsed:?}");
+        let crlf = ev.replace('\n', "\r\n");
+        assert_eq!(parse_events_jsonl(&crlf).len(), 2);
+
+        // the config's first key survives a BOM prefix
+        let (cfg, warnings) = crate::config::Config::parse("\u{feff}alert_cpu = 80\n");
+        assert_eq!(cfg.alert_cpu, Some(80.0), "the first key parses: {cfg:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
