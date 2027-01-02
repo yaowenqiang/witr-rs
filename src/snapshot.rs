@@ -129,8 +129,12 @@ pub fn load(path: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
 }
 
 pub fn load_from(raw: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
+    // an editor's BOM prefix or a Windows round-trip's CRLF endings must
+    // not fail the load — trim before the shape sniff
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let raw = raw.replace("\r\n", "\n");
     if raw.trim_start().starts_with('[') {
-        let procs: Vec<Process> = serde_json::from_str(raw)
+        let procs: Vec<Process> = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid snapshot JSON: {e}"))?;
         return Ok((procs, Vec::new()));
     }
@@ -141,7 +145,7 @@ pub fn load_from(raw: &str) -> Result<(Vec<Process>, Vec<Listener>), String> {
         listeners: Vec<Listener>,
     }
     let snap: Snap =
-        serde_json::from_str(raw).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+        serde_json::from_str(&raw).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
     Ok((snap.processes, snap.listeners))
 }
 
@@ -192,6 +196,9 @@ pub fn load_baseline(
 /// Parse a baseline from its JSON text — the `--baseline -` stdin
 /// form's entry point.
 pub fn load_baseline_from(raw: &str) -> Result<Baseline, String> {
+    // the BOM/CRLF trim lives in load_from; mirror it for the services
+    // pass so one edit can't drift from the other
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let (procs, listeners) = load_from(raw)?;
     let services: Vec<String> = serde_json::from_str::<serde_json::Value>(raw)
         .ok()

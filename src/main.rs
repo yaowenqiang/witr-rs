@@ -5475,6 +5475,10 @@ pub(crate) fn expand_input_pattern(pattern: &str) -> Result<Vec<String>, String>
 /// Fold an events-log's text into per-sentinel tallies, ranked by fire
 /// count. `since` (unix secs) limits the window; 0 keeps everything.
 /// Fleet events carry a `host` field and group per (host, signature).
+/// The UTF-8 BOM as a char — the parsers strip it by name so no
+/// per-site escape can drift.
+const BOM_CHAR: char = '\u{feff}';
+
 pub(crate) fn events_digest(text: &str, since: i64) -> Vec<DigestRow> {
     #[derive(Default)]
     struct Acc {
@@ -5489,7 +5493,10 @@ pub(crate) fn events_digest(text: &str, since: i64) -> Vec<DigestRow> {
     // (key) → pending fire stamps, matched FIFO by recoveries
     let mut pending: std::collections::HashMap<(String, String), Vec<i64>> =
         std::collections::HashMap::new();
-    for line in text.lines() {
+    for line in text
+    .lines()
+    .map(|l| l.strip_prefix(BOM_CHAR).unwrap_or(l).strip_suffix('\r').unwrap_or(l))
+    {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -5636,6 +5643,8 @@ pub(crate) struct DayRow {
 pub(crate) fn events_by_day(text: &str, since: i64, host: Option<&str>) -> Vec<DayRow> {
     let mut days: std::collections::BTreeMap<i64, (usize, usize)> = Default::default();
     for line in text.lines() {
+        let line = line.strip_prefix(BOM_CHAR).unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -5715,6 +5724,8 @@ pub(crate) struct HourRow {
 pub(crate) fn events_by_hour(text: &str, since: i64, host: Option<&str>) -> Vec<HourRow> {
     let mut acc = vec![(0usize, 0usize); 24];
     for line in text.lines() {
+        let line = line.strip_prefix(BOM_CHAR).unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -5852,7 +5863,10 @@ pub(crate) fn parse_record_processes(text: &str) -> Vec<ProcSample> {
         // rate columns (the row spacing is exact, not the median guess)
         let mut io_prev: std::collections::HashMap<(Pid, String), (i64, u64, u64)> =
             std::collections::HashMap::new();
-        for line in text.lines() {
+        for line in text
+            .lines()
+            .map(|l| l.strip_prefix('\u{feff}').unwrap_or(l).strip_suffix('\r').unwrap_or(l))
+        {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -12879,6 +12893,31 @@ timestamp,pid,user,name,cpu_pct,rss_mb,io_read_bps,io_write_bps,gpu_sm,sys_load1
         assert!(text.contains("user procs"), "{text}");
         assert!(text.contains("MISSING"), "{text}");
         assert!(text.contains("--record-fds"), "{text}");
+    }
+
+    #[test]
+    fn events_digest_tolerates_bom_and_crlf() {
+        let ev = r#"{"kind":"alert","at_unix":1766000000,"name":"system","detail":"load 5 above 4"}
+{"kind":"recovered","at_unix":1766000300,"name":"system","detail":"load back under 4"}
+"#;
+        let bom = format!("\u{feff}{ev}");
+        let rows = events_digest(&bom, 0);
+        assert_eq!(rows.len(), 1, "the BOM does not eat the first event: {rows:?}");
+        let crlf = ev.replace('\n', "\r\n");
+        eprintln!(
+            "PROBE crlf_lines={:?} mapped_first={:?}",
+            crlf.lines().next(),
+            crlf
+                .lines()
+                .map(|l| l.strip_prefix('\u{feff}').unwrap_or(l).strip_suffix('\r').unwrap_or(l))
+                .next()
+        );
+        let rows = events_digest(&crlf, 0);
+        assert_eq!(rows.len(), 1, "CRLF endings parse: {rows:?}");
+        let days = events_by_day(&bom, 0, None);
+        assert_eq!(days.len(), 1, "{days:?}");
+        let hours = events_by_hour(&bom, 0, None);
+        assert_eq!(hours.iter().map(|h| h.fires).sum::<usize>(), 1);
     }
 
     #[test]
