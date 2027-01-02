@@ -6,6 +6,10 @@
 
 **1.3.1 安全通告扫描**:`tools/osv-scan.py` 用 OSV 数据库(RustSec 落地处)逐锁文件包查询(217 包,零 stdlib 外依赖);CI 步骤常驻——命中即红直到 crate 升级(负测试用 chrono 0.4.19 的两条已知通告验证过扫描器真会喊)。当前全清。
 
+**1.4.x**: 依赖栈再度现代化（sha2 0.11 / clap_mangen 0.3）；解析器全量容忍 BOM 与 CRLF（录制、事件日志、基线、配置文件——Windows 往返与 Excel 痕迹不再丢数据）；运维工具三件套（`tools/` 下 audit 六查 / osv-scan / release_check / release_ladder——tag 漂移事故的工具化闭环）。
+
+**1.3.x（79 个版本）**: 三条弧线——**回看面**（`--agg` 七板：聚合 / 用户上卷 / 哨兵回放 / 自描述 / 机器画像 / 对比 / 机器对比；哨兵回放覆盖机器八件 + 进程十一件 + 每用户三件——"采一晚白天复盘"全量闭环）；**观测面**（digest 四板：体检 / 告警对比 / 按天 / 按小时；`--plot` 热力图家族与长录制抽稀）；**流程面**（审计的六道门、发布阶梯与验证工具、运维手册）——外加每用户哨兵三件套、`--record` 的 fd / conn / net 列、多文件与 stdin 输入、`--service-name` 命名看门狗。
+
 **1.4.0 依赖栈升级**:sha2 0.10 → 0.11(digest 0.11 的 Output 不再实现 LowerHex——exe-change 哨兵的文件哈希改为逐字节 `{:02x}` 手工 hex,输出与旧格式逐位一致),clap_mangen 0.2 → 0.3(man 页生成零改动迁移);OSV 全锁扫描零通告。
 **1.3.0 依赖栈升级**:windows crate 0.58 → 0.62(唯一适配:Restart Manager 会话旗标入参从裸 `0` 变 `Option<u32>`——`None` 等价语义)——声明 major 至此全部现代化;另见 1.2.0 的 ratatui 0.30 / crossterm 0.29。
 **1.2.0 依赖栈升级**:ratatui 0.29 → 0.30(0 改动迁移),crossterm 0.28 → 0.29 同步(消除树中双终幕库版本——同终端两份 raw-mode 实现是脆弱形态)。
