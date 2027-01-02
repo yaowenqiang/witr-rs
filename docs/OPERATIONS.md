@@ -111,8 +111,12 @@ versions, HEAD has moved on and the tag silently points at the newest
 commit. A release then ships the wrong build under the old version
 number (three releases were built from the v1.3.67 tree this way). The
 rule: recreate tags with an explicit sha, never at HEAD —
+`tools/release_ladder.py` encodes the whole procedure (it derives each
+version's commit from the git history, so no hand-mapped sha list can
+drift):
 ```bash
-git tag -f vX.Y.Z <commit-sha> && git push -f origin vX.Y.Z
+python3 tools/release_ladder.py v1.4.3 v1.3.60 v1.3.59   # newest first
+git tag -f vX.Y.Z <commit-sha> && git push -f origin vX.Y.Z   # the manual form
 ```
 — and after any re-tag, verify `git ls-remote --tags origin vX.Y.Z`
 matches the expected sha *before* trusting the build. Healing releases
