@@ -6208,11 +6208,6 @@ mod tests {
             );
         }
         let fires = system_alert_picks(&draining, &mut state, &limits(Some(1.0)), 3);
-        eprintln!("DEBUG len={} first_t={:?} last={:?} fires={fires:?} firing={}",
-            state.mem_eta_hist.len(),
-            state.mem_eta_hist.front().map(|(t, _)| t),
-            state.mem_eta_hist.back(),
-            state.mem_eta_firing);
         assert_eq!(fires.len(), 1, "{fires:?}");
         let d = &fires[0].1;
         assert!(d.contains("memory draining fast"), "{d}");
